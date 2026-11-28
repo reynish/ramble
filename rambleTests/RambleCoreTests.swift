@@ -1,5 +1,8 @@
+import AppKit
+import CoreGraphics
 import Foundation
 import Libsql
+import SwiftUI
 import Testing
 @testable import ramble
 
@@ -208,6 +211,115 @@ struct RambleCoreTests {
         #expect(coordinator.historyEntries.first?.refinedText == "Hey team, let's ship v2 today!")
         #expect(coordinator.historyEntries.first?.appName == "Slack")
         #expect(coordinator.pipelineState == .completed(refinedText: "Hey team, let's ship v2 today!"))
+    }
+
+    // MARK: - Floating HUD Lifecycle & Liquid Glass Panel
+
+    @Test @MainActor func hudControllerLifecycleAndShadowConfiguration() throws {
+        let hud = FloatingHUDController()
+        defer { hud.hide() }
+
+        #expect(hud.isVisible == false)
+
+        hud.update(
+            state: .recording(
+                audioLevel: 0.5,
+                partialTranscript: "",
+                targetApp: "QuickTime Player"
+            ),
+            targetBundleID: "com.apple.QuickTimePlayerX",
+            onStop: {},
+            onCancel: {}
+        )
+
+        #expect(hud.isVisible == true)
+        #expect(hud.currentPanelFrame != nil)
+
+        if #available(macOS 26.0, *) {
+            #expect(hud.panelHasWindowShadow == false)
+        }
+
+        hud.update(
+            state: .recording(
+                audioLevel: 0.7,
+                partialTranscript: "This is a live multiline dictation transcript check",
+                targetApp: "QuickTime Player"
+            ),
+            targetBundleID: "com.apple.QuickTimePlayerX",
+            onStop: {},
+            onCancel: {}
+        )
+        let multilineFrame = try #require(hud.currentPanelFrame)
+        #expect(multilineFrame.width > 0)
+        #expect(multilineFrame.height > 0)
+
+        hud.update(state: .completed(refinedText: "Done"), onStop: {}, onCancel: {})
+        let compactFrame = try #require(hud.currentPanelFrame)
+        #expect(hud.isVisible == true)
+        #expect(compactFrame.width > 0)
+        #expect(compactFrame.height > 0)
+
+        hud.update(state: .idle, onStop: {}, onCancel: {})
+        #expect(hud.isVisible == false)
+    }
+
+    @Test @MainActor func hudControllerPipelineStatesAndExplicitHide() throws {
+        let hud = FloatingHUDController()
+        defer { hud.hide() }
+
+        let activeStates: [PipelineState] = [
+            .transcribing(targetApp: "Slack"),
+            .refining(rawTranscript: "um deploy staging build", backendName: "Ollama", targetApp: "Slack"),
+            .inserting(refinedText: "Deploy staging build.", targetApp: "Slack"),
+            .error("Microphone permission required")
+        ]
+
+        for state in activeStates {
+            hud.update(state: state, targetBundleID: "com.tinyspeck.slackmacgap", onStop: {}, onCancel: {})
+            #expect(hud.isVisible == true)
+            let frame = try #require(hud.currentPanelFrame)
+            #expect(frame.width > 0)
+            #expect(frame.height > 0)
+        }
+
+        hud.hide()
+        #expect(hud.isVisible == false)
+    }
+
+    @Test @MainActor func floatingHUDViewInitializesAndTriggersCallbacks() {
+        var stopCount = 0
+        var cancelCount = 0
+
+        let defaultBundleView = FloatingHUDView(
+            state: .idle,
+            onStopClicked: { stopCount += 1 },
+            onCancelClicked: { cancelCount += 1 }
+        )
+        #expect(defaultBundleView.state == .idle)
+        #expect(defaultBundleView.targetBundleID == nil)
+
+        let recordingView = FloatingHUDView(
+            state: .recording(audioLevel: 0.4, partialTranscript: "Testing HUD", targetApp: "Notes"),
+            targetBundleID: "com.apple.Notes",
+            onStopClicked: { stopCount += 1 },
+            onCancelClicked: { cancelCount += 1 }
+        )
+        #expect(recordingView.targetBundleID == "com.apple.Notes")
+        let recordingHost = NSHostingView(rootView: recordingView)
+        #expect(recordingHost.fittingSize.width > 0)
+
+        recordingView.onStopClicked()
+        recordingView.onCancelClicked()
+        #expect(stopCount == 1)
+        #expect(cancelCount == 1)
+
+        let completedView = FloatingHUDView(
+            state: .completed(refinedText: "Done"),
+            onStopClicked: {},
+            onCancelClicked: {}
+        )
+        let completedHost = NSHostingView(rootView: completedView)
+        #expect(completedHost.fittingSize.width > 0)
     }
 }
 

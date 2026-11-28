@@ -44,6 +44,7 @@ final class RambleAppRuntime {
         coordinator.onPipelineStateChanged = { [weak coordinator, weak hudController] state in
             hudController?.update(
                 state: state,
+                targetBundleID: coordinator?.lastCapturedContext.bundleIdentifier,
                 onStop: { coordinator?.triggerStopAndProcess() },
                 onCancel: { coordinator?.triggerCancelRecording() }
             )

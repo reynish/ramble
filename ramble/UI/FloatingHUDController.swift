@@ -20,7 +20,13 @@ final class NonActivatingPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
+        // On macOS 26+, SwiftUI .glassEffect uses SDFLayer which draws its own native shadow;
+        // enabling NSPanel.hasShadow adds a 1px WindowServer rim and stale resize ghosting.
+        if #available(macOS 26.0, *) {
+            hasShadow = false
+        } else {
+            hasShadow = true
+        }
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         isMovableByWindowBackground = false
@@ -32,10 +38,17 @@ final class NonActivatingPanel: NSPanel {
 /// Manages presentation, positioning, and auto-hide lifecycle of the floating dictation HUD.
 @MainActor
 public final class FloatingHUDController {
-    private static let bottomMarginAboveDock: CGFloat = 48
-    private static let pillOuterVerticalPadding: CGFloat = 8
+    private static let bottomMarginAboveDock: CGFloat = 44
     private static let completedAutoHideSeconds: Double = 1.0
     private static let errorAutoHideSeconds: Double = 3.5
+
+    static var outerPadding: CGFloat {
+        if #available(macOS 26.0, *) {
+            return 24
+        } else {
+            return 0
+        }
+    }
 
     private var panel: NonActivatingPanel?
     private var hostingView: NSHostingView<FloatingHUDView>?
@@ -44,9 +57,14 @@ public final class FloatingHUDController {
 
     public init() {}
 
+    public var isVisible: Bool { panel?.isVisible ?? false }
+    public var currentPanelFrame: CGRect? { panel?.frame }
+    public var panelHasWindowShadow: Bool? { panel?.hasShadow }
+
     /// Updates the floating HUD for the given pipeline state, showing or hiding the panel as needed.
     public func update(
         state: PipelineState,
+        targetBundleID: String? = nil,
         onStop: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -60,6 +78,7 @@ public final class FloatingHUDController {
 
         let hudView = FloatingHUDView(
             state: state,
+            targetBundleID: targetBundleID,
             onStopClicked: onStop,
             onCancelClicked: onCancel
         )
@@ -67,18 +86,20 @@ public final class FloatingHUDController {
         let (panel, hostingView) = ensurePanel(with: hudView)
         hostingView.rootView = hudView
         hostingView.invalidateIntrinsicContentSize()
-        hostingView.layoutSubtreeIfNeeded()
 
         let fittingSize = hostingView.fittingSize
         let targetSize = CGSize(
-            width: max(fittingSize.width, 380),
-            height: max(fittingSize.height, 56)
+            width: max(fittingSize.width, 160),
+            height: max(fittingSize.height, 44)
         )
 
         let screen = resolveTargetScreen()
         let frame = centeredBottomFrame(for: targetSize, on: screen)
         if panel.frame != frame {
             panel.setFrame(frame, display: true)
+            if panel.hasShadow {
+                panel.invalidateShadow()
+            }
         }
 
         panel.orderFrontRegardless()
@@ -110,13 +131,15 @@ public final class FloatingHUDController {
         }
 
         let hostingView = NSHostingView(rootView: initialView)
+        hostingView.sizingOptions = [.intrinsicContentSize]
+
         let initialSize = hostingView.fittingSize
         let panel = NonActivatingPanel(
             contentRect: CGRect(
                 x: 0,
                 y: 0,
-                width: max(initialSize.width, 380),
-                height: max(initialSize.height, 56)
+                width: max(initialSize.width, 160),
+                height: max(initialSize.height, 44)
             )
         )
         panel.contentView = hostingView
@@ -161,7 +184,7 @@ public final class FloatingHUDController {
         }
 
         let rawX = visibleFrame.midX - (size.width / 2.0)
-        let rawY = visibleFrame.minY + Self.bottomMarginAboveDock - Self.pillOuterVerticalPadding
+        let rawY = visibleFrame.minY + Self.bottomMarginAboveDock - Self.outerPadding
 
         let maxX = max(visibleFrame.minX, visibleFrame.maxX - size.width)
         let maxY = max(visibleFrame.minY, visibleFrame.maxY - size.height)
