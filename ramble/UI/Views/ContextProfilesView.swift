@@ -308,13 +308,14 @@ public struct ContextProfilesView: View {
     private var accessibilityInspectorCard: some View {
         let context = coordinator.lastCapturedContext
         let matchedProfile = coordinator.settings.profile(for: context)
+        let matchedRubrics = coordinator.settings.activeRubrics(for: context)
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Label("Accessibility Context Inspector", systemImage: "macwindow.and.cursorarrow")
+                    Label("Accessibility & User Task Inspector", systemImage: "macwindow.and.cursorarrow")
                         .font(.subheadline.weight(.semibold))
-                    Text("Inspect the frontmost external app, window title, and thread context captured for AI refinement.")
+                    Text("Inspect the frontmost external app, inferred task, input field placeholder, and conversation thread context.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -334,7 +335,7 @@ public struct ContextProfilesView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    Text("Accessibility permission is required to read surrounding text and window titles from other apps.")
+                    Text("Accessibility permission is required to read surrounding chat threads, field labels, and window titles.")
                         .font(.caption)
                     Spacer()
                     Button("Grant Accessibility") {
@@ -351,9 +352,19 @@ public struct ContextProfilesView: View {
                 inspectorRow("Detected App", context.appName ?? "None captured yet")
                 inspectorRow("Bundle ID", context.bundleIdentifier ?? "—")
                 inspectorRow("Detected Category", context.category.displayName)
+                inspectorRow("Detected Task", context.inferredTask ?? "—")
                 inspectorRow("Window Title", context.windowTitle ?? "—")
-                inspectorRow("Focused Element", context.focusedElementRole ?? "—")
+                inspectorRow("Document / URL", context.documentURL ?? "—")
+                inspectorRow(
+                    "Focused Element",
+                    [context.focusedElementRole, context.focusedElementSubrole, context.focusedElementLabel.map { "\"\($0)\"" }]
+                        .compactMap { $0 }
+                        .joined(separator: " · ")
+                        .ifEmpty("—")
+                )
+                inspectorRow("AX Nodes Scanned", context.accessibilityNodeCount > 0 ? "\(context.accessibilityNodeCount)" : "—")
                 inspectorRow("Matched Profile", matchedProfile?.displayName ?? "Default")
+                inspectorRow("Active Rubrics", matchedRubrics.isEmpty ? "None" : matchedRubrics.map(\.name).joined(separator: ", "))
             }
 
             if let bundleID = context.bundleIdentifier,
@@ -389,26 +400,40 @@ public struct ContextProfilesView: View {
                 }
             }
 
+            if let draft = context.focusedValueExcerpt, !draft.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Focused Input Field Draft")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(draft)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+
             VStack(alignment: .leading, spacing: 4) {
-                Text("Surrounding Text Preview")
+                Text("Pulled Conversation / Nearby UI Context")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                if let surrounding = context.surroundingText, !surrounding.isEmpty {
+                if let nearby = context.conversationContext ?? context.surroundingText, !nearby.isEmpty {
                     ScrollView {
-                        Text(surrounding)
+                        Text(nearby)
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
                     }
-                    .frame(height: 110)
+                    .frame(height: 130)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .strokeBorder(.quaternary, lineWidth: 1)
                     )
                 } else {
-                    Text("No surrounding text captured yet. Focus Slack, Mail, Notes, or an editor and click \"Capture Last Active App\".")
+                    Text("No surrounding UI text captured yet. Focus Slack, Messages, Mail, Notes, or an editor and click \"Capture Last Active App\".")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .padding(10)
@@ -439,6 +464,12 @@ public struct ContextProfilesView: View {
             return
         }
         vocabularyText = coordinator.settings.writingProfiles[index].customVocabulary.joined(separator: ", ")
+    }
+}
+
+private extension String {
+    func ifEmpty(_ fallback: String) -> String {
+        isEmpty ? fallback : self
     }
 }
 
@@ -570,29 +601,6 @@ private struct AddAppOverrideSheet: View {
         let id = app.bundleIdentifier ?? ""
         bundleID = id
         displayName = app.localizedName ?? id
-        category = guessCategory(bundleID: id)
-    }
-
-    private func guessCategory(bundleID: String) -> AppCategory {
-        let lower = bundleID.lowercased()
-        if lower.contains("slack") || lower.contains("messages") || lower.contains("discord") || lower.contains("teams") {
-            return .chat
-        }
-        if lower.contains("xcode") || lower.contains("vscode") || lower.contains("cursor") || lower.contains("jetbrains") {
-            return .codeEditor
-        }
-        if lower.contains("safari") || lower.contains("chrome") || lower.contains("firefox") || lower.contains("arc") {
-            return .browser
-        }
-        if lower.contains("mail") || lower.contains("outlook") || lower.contains("spark") {
-            return .email
-        }
-        if lower.contains("terminal") || lower.contains("iterm") || lower.contains("warp") || lower.contains("ghostty") {
-            return .terminal
-        }
-        if lower.contains("notes") || lower.contains("notion") || lower.contains("obsidian") || lower.contains("pages") {
-            return .document
-        }
-        return .general
+        category = ActiveAppContextService.classifyApp(bundleIdentifier: id, appName: displayName)
     }
 }

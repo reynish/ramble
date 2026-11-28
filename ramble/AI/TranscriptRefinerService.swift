@@ -16,6 +16,8 @@ nonisolated public final class TranscriptRefinerService: TranscriptRefining, Sen
         rawTranscript: String,
         context: CapturedAppContext,
         profile: AppWritingProfile?,
+        rubrics: [EvaluationRubric] = [],
+        feedbackExamples: [FeedbackExample] = [],
         backend: AIBackendConfig,
         useFallbackCleanupOnFailure: Bool
     ) async throws -> String {
@@ -27,7 +29,9 @@ nonisolated public final class TranscriptRefinerService: TranscriptRefining, Sen
         let prompts = PromptBuilder.buildPrompts(
             rawTranscript: trimmedRaw,
             context: context,
-            profile: profile
+            profile: profile,
+            rubrics: rubrics,
+            feedbackExamples: feedbackExamples
         )
 
         do {
@@ -126,7 +130,6 @@ nonisolated public final class TranscriptRefinerService: TranscriptRefining, Sen
             return text
         }
 
-        // Only strip when there are exactly two triple-backtick fences (opening and closing).
         let fenceCount = text.components(separatedBy: "```").count - 1
         guard fenceCount == 2 else { return text }
 

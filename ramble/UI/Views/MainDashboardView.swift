@@ -4,17 +4,19 @@ import SwiftUI
 
 public enum DashboardSection: String, CaseIterable, Identifiable, Hashable {
     case history
-    case backends
+    case rubrics
     case contextProfiles
+    case backends
     case hotkeyPermissions
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .history: return "History & Search"
-        case .backends: return "AI Backends"
+        case .history: return "History & Feedback"
+        case .rubrics: return "Rubrics & Tuning"
         case .contextProfiles: return "App Context & Styles"
+        case .backends: return "AI Backends"
         case .hotkeyPermissions: return "Hotkey & Permissions"
         }
     }
@@ -22,8 +24,9 @@ public enum DashboardSection: String, CaseIterable, Identifiable, Hashable {
     public var symbolName: String {
         switch self {
         case .history: return "clock.arrow.circlepath"
-        case .backends: return "cpu"
+        case .rubrics: return "checklist.checked"
         case .contextProfiles: return "sparkles.rectangle.stack"
+        case .backends: return "cpu"
         case .hotkeyPermissions: return "keyboard"
         }
     }
@@ -59,7 +62,7 @@ public struct MainDashboardView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 900, minHeight: 600)
+        .frame(minWidth: 960, minHeight: 620)
         .onAppear {
             coordinator.refreshPermissionsStatus()
         }
@@ -75,11 +78,16 @@ public struct MainDashboardView: View {
     private var detailContent: some View {
         switch selectedSection ?? .history {
         case .history:
-            HistoryDashboardView(coordinator: coordinator)
-        case .backends:
-            BackendsSettingsView(coordinator: coordinator)
+            HistoryDashboardView(
+                coordinator: coordinator,
+                onNavigateToRubrics: { selectedSection = .rubrics }
+            )
+        case .rubrics:
+            RubricsTuningView(coordinator: coordinator)
         case .contextProfiles:
             ContextProfilesView(coordinator: coordinator)
+        case .backends:
+            BackendsSettingsView(coordinator: coordinator)
         case .hotkeyPermissions:
             HotkeyPermissionsView(coordinator: coordinator)
         }
@@ -256,38 +264,79 @@ private struct SampleCleanupSimulatorSheet: View {
     @Bindable var coordinator: DictationCoordinator
     @Environment(\.dismiss) private var dismiss
 
-    @State private var rawInput: String = "um hey team so basically I think we should uh push the release to Thursday morning because the auth migration still needs like two more tests"
-    @State private var selectedCategory: AppCategory = .chat
+    private struct SampleScenario {
+        let title: String
+        let appName: String
+        let bundleID: String
+        let windowTitle: String
+        let fieldLabel: String
+        let conversation: String
+        let category: AppCategory
+        let text: String
+    }
+
+    private static let samples: [SampleScenario] = [
+        SampleScenario(
+            title: "Slack Thread",
+            appName: "Slack",
+            bundleID: "com.tinyspeck.slackmacgap",
+            windowTitle: "#eng-release — Thread",
+            fieldLabel: "Reply in thread (#eng-release)",
+            conversation: """
+            Alice Chen: Are we still shipping v2.4 today or waiting on auth tests?
+            Marcus Rivera: Auth migration PR #418 merged, just running integration checks now.
+            """,
+            category: .chat,
+            text: "um hey Alice and Marcus so basically I think we should uh push the release to Thursday morning because PR 418 still needs like two more staging tests"
+        ),
+        SampleScenario(
+            title: "Code Review",
+            appName: "Xcode",
+            bundleID: "com.apple.dt.Xcode",
+            windowTitle: "DictationCoordinator.swift — ramble",
+            fieldLabel: "Review comment",
+            conversation: """
+            File: ramble/App/DictationCoordinator.swift
+            func triggerStopAndProcess() { ... }
+            """,
+            category: .codeEditor,
+            text: "uh yeah let's rename fetch user data to fetchUserProfile in dictation coordinator and make sure we handle empty transcript error without crashing"
+        ),
+        SampleScenario(
+            title: "Email Reply",
+            appName: "Mail",
+            bundleID: "com.apple.mail",
+            windowTitle: "Re: Q3 Metrics Deck Review",
+            fieldLabel: "Message Body",
+            conversation: """
+            From: Sarah Jenkins <sarah@acme.io>
+            Subject: Q3 Metrics Deck Review
+            Let me know once you've reviewed slides 4–9 so we can lock Tuesday's sync.
+            """,
+            category: .email,
+            text: "hi Sarah thanks for sending over the Q3 metrics um I reviewed the deck and I think we are ready to schedule the sync for Tuesday at 2 PM let me know if that works best"
+        ),
+    ]
+
+    @State private var rawInput: String = samples[0].text
+    @State private var selectedCategory: AppCategory = samples[0].category
+    @State private var simulatedAppName: String = samples[0].appName
+    @State private var simulatedBundleID: String = samples[0].bundleID
+    @State private var simulatedWindowTitle: String = samples[0].windowTitle
+    @State private var simulatedFieldLabel: String = samples[0].fieldLabel
+    @State private var simulatedConversation: String = samples[0].conversation
     @State private var isRunning: Bool = false
     @State private var lastResult: String = ""
     @State private var lastError: String?
     @State private var copied: Bool = false
 
-    private let samples: [(title: String, category: AppCategory, text: String)] = [
-        (
-            "Slack Update",
-            .chat,
-            "um hey team so basically I think we should uh push the release to Thursday morning because the auth migration still needs like two more tests"
-        ),
-        (
-            "Code Review Note",
-            .codeEditor,
-            "uh yeah let's rename fetch user data to fetchUserProfile in dictations coordinator and make sure we handle empty transcript error without crashing"
-        ),
-        (
-            "Email Follow-up",
-            .email,
-            "hi Sarah thanks for sending over the Q3 metrics um I reviewed the deck and I think we are ready to schedule the sync for Tuesday at 2 PM let me know if that works best"
-        ),
-    ]
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Sample Cleanup Simulator")
+                    Text("Sample Cleanup & Context Simulator")
                         .font(.title3.weight(.semibold))
-                    Text("Test AI refinement, writing profiles, and history vector storage without using the microphone.")
+                    Text("Simulate dictation with Accessibility thread context, active rubrics, and learned feedback.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -301,10 +350,15 @@ private struct SampleCleanupSimulatorSheet: View {
                 Text("Presets:")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
-                ForEach(samples, id: \.title) { sample in
+                ForEach(Self.samples, id: \.title) { sample in
                     Button(sample.title) {
                         rawInput = sample.text
                         selectedCategory = sample.category
+                        simulatedAppName = sample.appName
+                        simulatedBundleID = sample.bundleID
+                        simulatedWindowTitle = sample.windowTitle
+                        simulatedFieldLabel = sample.fieldLabel
+                        simulatedConversation = sample.conversation
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -333,13 +387,28 @@ private struct SampleCleanupSimulatorSheet: View {
                 .background(.quaternary, in: Capsule())
             }
 
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Simulated Pulled Accessibility Thread / UI Context")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $simulatedConversation)
+                    .font(.caption.monospaced())
+                    .frame(height: 64)
+                    .padding(6)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(.quaternary, lineWidth: 1)
+                    )
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Raw Speech Transcript")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 TextEditor(text: $rawInput)
                     .font(.body)
-                    .frame(height: 95)
+                    .frame(height: 80)
                     .padding(6)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(
@@ -377,7 +446,7 @@ private struct SampleCleanupSimulatorSheet: View {
             if !lastResult.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Refined Output (Saved to History)")
+                        Text("Refined Output (Saved to History with Full Context)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -397,7 +466,7 @@ private struct SampleCleanupSimulatorSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(10)
                     }
-                    .frame(height: 110)
+                    .frame(height: 95)
                     .background(.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
@@ -407,17 +476,37 @@ private struct SampleCleanupSimulatorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 580)
+        .frame(width: 600)
     }
 
     private func runSample() {
         isRunning = true
         lastError = nil
         copied = false
+
+        let inferredTask = ActiveAppContextService.inferTask(
+            category: selectedCategory,
+            appName: simulatedAppName,
+            windowTitle: simulatedWindowTitle,
+            documentURL: nil,
+            focusedRole: "AXTextArea",
+            focusedSubrole: nil,
+            focusedLabel: simulatedFieldLabel,
+            hasSelectedText: false,
+            hasFocusedValue: false,
+            hasConversationContext: !simulatedConversation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+
         let simulatedContext = CapturedAppContext(
-            bundleIdentifier: "com.ramble.simulator.\(selectedCategory.rawValue)",
-            appName: "\(selectedCategory.displayName) Simulator",
-            windowTitle: "Sample Cleanup",
+            bundleIdentifier: simulatedBundleID,
+            appName: simulatedAppName,
+            windowTitle: simulatedWindowTitle,
+            focusedElementRole: "AXTextArea",
+            focusedElementLabel: simulatedFieldLabel,
+            conversationContext: simulatedConversation,
+            surroundingText: simulatedConversation,
+            inferredTask: inferredTask,
+            accessibilityNodeCount: 28,
             category: selectedCategory
         )
 

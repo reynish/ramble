@@ -47,11 +47,33 @@ public protocol TranscriptRefining: Sendable {
         rawTranscript: String,
         context: CapturedAppContext,
         profile: AppWritingProfile?,
+        rubrics: [EvaluationRubric],
+        feedbackExamples: [FeedbackExample],
         backend: AIBackendConfig,
         useFallbackCleanupOnFailure: Bool
     ) async throws -> String
 
     func testConnection(backend: AIBackendConfig) async -> ConnectionTestResult
+}
+
+public extension TranscriptRefining {
+    func refine(
+        rawTranscript: String,
+        context: CapturedAppContext,
+        profile: AppWritingProfile?,
+        backend: AIBackendConfig,
+        useFallbackCleanupOnFailure: Bool
+    ) async throws -> String {
+        try await refine(
+            rawTranscript: rawTranscript,
+            context: context,
+            profile: profile,
+            rubrics: [],
+            feedbackExamples: [],
+            backend: backend,
+            useFallbackCleanupOnFailure: useFallbackCleanupOnFailure
+        )
+    }
 }
 
 public protocol EmbeddingGenerating: Sendable {
@@ -65,6 +87,14 @@ public protocol HistoryStoring: AnyObject {
     func fetchRecent(limit: Int, category: AppCategory?) throws -> [DictationEntry]
     func searchKeyword(query: String, limit: Int, category: AppCategory?) throws -> [DictationEntry]
     func searchSemantic(query: String, limit: Int, category: AppCategory?) throws -> [DictationEntry]
+    func saveEvaluation(_ evaluation: RunEvaluation, for entry: DictationEntry) throws
+    func deleteEvaluation(entryID: UUID) throws
+    func fetchFeedbackExamples(limit: Int, category: AppCategory?) throws -> [FeedbackExample]
+    func fetchRelevantFeedback(
+        rawTranscript: String,
+        context: CapturedAppContext,
+        limit: Int
+    ) throws -> [FeedbackExample]
     func delete(id: UUID) throws
     func clearAll() throws
     func computeStats() throws -> HistoryStats

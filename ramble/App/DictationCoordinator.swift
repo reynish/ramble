@@ -18,6 +18,26 @@ public enum HistorySearchMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum HistoryReviewFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case withRichContext
+    case evaluated
+    case needsAttention
+    case unreviewed
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .all: return "All Runs"
+        case .withRichContext: return "Has AX Context"
+        case .evaluated: return "Evaluated"
+        case .needsAttention: return "Needs Tweaks / Bad"
+        case .unreviewed: return "Unreviewed"
+        }
+    }
+}
+
 @Observable
 @MainActor
 public final class DictationCoordinator {
@@ -36,6 +56,7 @@ public final class DictationCoordinator {
     }
 
     public private(set) var historyEntries: [DictationEntry] = []
+    public private(set) var feedbackExamples: [FeedbackExample] = []
     public private(set) var stats: HistoryStats = HistoryStats()
     public private(set) var lastCapturedContext: CapturedAppContext = CapturedAppContext()
     public private(set) var microphoneAuthorized: Bool = false
@@ -46,6 +67,7 @@ public final class DictationCoordinator {
     public var searchQuery: String = ""
     public var searchMode: HistorySearchMode = .semantic
     public var selectedCategoryFilter: AppCategory?
+    public var selectedReviewFilter: HistoryReviewFilter = .all
 
     public var onPipelineStateChanged: ((PipelineState) -> Void)?
 
@@ -155,7 +177,7 @@ public final class DictationCoordinator {
             break
         }
 
-        // Capture target app & Accessibility thread context BEFORE any UI updates
+        // Capture target app & Accessibility thread/task context BEFORE any UI updates
         let captured = contextService.captureActiveContext()
         activeContextForSession = captured
         lastCapturedContext = captured
@@ -232,6 +254,12 @@ public final class DictationCoordinator {
     ) async {
         let backend = settings.activeBackend
         let profile = settings.profile(for: context)
+        let activeRubrics = settings.activeRubrics(for: context)
+        let relevantFeedback = (try? historyStore.fetchRelevantFeedback(
+            rawTranscript: rawTranscript,
+            context: context,
+            limit: 4
+        )) ?? []
 
         pipelineState = .refining(
             rawTranscript: rawTranscript,
@@ -244,6 +272,8 @@ public final class DictationCoordinator {
                 rawTranscript: rawTranscript,
                 context: context,
                 profile: profile,
+                rubrics: activeRubrics,
+                feedbackExamples: relevantFeedback,
                 backend: backend,
                 useFallbackCleanupOnFailure: settings.useFallbackCleanupOnFailure
             )
@@ -252,6 +282,8 @@ public final class DictationCoordinator {
                 ? rawTranscript
                 : refined
 
+            let resolvedStyle = profile?.styleInstruction ?? context.category.defaultStyleInstruction
+
             let entry = DictationEntry(
                 rawTranscript: rawTranscript,
                 refinedText: finalText,
@@ -259,7 +291,19 @@ public final class DictationCoordinator {
                 appName: context.appName,
                 appCategory: context.category,
                 windowTitle: context.windowTitle,
+                documentURL: context.documentURL,
+                focusedElementRole: context.focusedElementRole,
+                focusedElementLabel: context.focusedElementLabel,
+                inferredTask: context.inferredTask,
+                selectedText: context.selectedText,
+                focusedFieldContext: context.focusedValueExcerpt,
+                conversationContext: context.conversationContext,
                 surroundingContext: context.surroundingText,
+                accessibilityNodeCount: context.accessibilityNodeCount,
+                appliedProfileName: profile?.displayName ?? context.category.displayName,
+                appliedStyleInstruction: resolvedStyle,
+                appliedRubricNames: activeRubrics.map(\.name),
+                appliedFeedbackCount: relevantFeedback.count,
                 backendName: backend.name,
                 modelName: backend.model.isEmpty ? backend.kind.displayName : backend.model,
                 durationSeconds: duration
@@ -287,32 +331,124 @@ public final class DictationCoordinator {
         }
     }
 
+    // MARK: - Evaluations, Rubrics & Re-running
+
+    public func saveEvaluation(_ evaluation: RunEvaluation, for entry: DictationEntry) {
+        do {
+            try historyStore.saveEvaluation(evaluation, for: entry)
+            reloadHistory()
+        } catch {
+            statusBannerMessage = "Evaluation save error: \(error.localizedDescription)"
+        }
+    }
+
+    public func deleteEvaluation(for entryID: UUID) {
+        do {
+            try historyStore.deleteEvaluation(entryID: entryID)
+            reloadHistory()
+        } catch {
+            statusBannerMessage = "Evaluation delete error: \(error.localizedDescription)"
+        }
+    }
+
+    /// Re-runs AI refinement on an existing history run using its captured Accessibility context,
+    /// active rubrics, and all currently saved user feedback lessons.
+    public func previewRerunRefinement(for entry: DictationEntry) async throws -> String {
+        let context = entry.reconstructedContext()
+        let backend = settings.activeBackend
+        let profile = settings.profile(for: context)
+        let activeRubrics = settings.activeRubrics(for: context)
+        let relevantFeedback = (try? historyStore.fetchRelevantFeedback(
+            rawTranscript: entry.rawTranscript,
+            context: context,
+            limit: 4
+        )) ?? []
+
+        return try await refinerService.refine(
+            rawTranscript: entry.rawTranscript,
+            context: context,
+            profile: profile,
+            rubrics: activeRubrics,
+            feedbackExamples: relevantFeedback,
+            backend: backend,
+            useFallbackCleanupOnFailure: settings.useFallbackCleanupOnFailure
+        )
+    }
+
+    public func applyUpdatedRefinement(_ newRefinedText: String, to entry: DictationEntry) {
+        let context = entry.reconstructedContext()
+        let activeRubrics = settings.activeRubrics(for: context)
+        let relevantFeedback = (try? historyStore.fetchRelevantFeedback(
+            rawTranscript: entry.rawTranscript,
+            context: context,
+            limit: 4
+        )) ?? []
+
+        var updated = entry
+        updated.refinedText = newRefinedText
+        updated.wordCount = newRefinedText.split(whereSeparator: \.isWhitespace).count
+        updated.appliedRubricNames = activeRubrics.map(\.name)
+        updated.appliedFeedbackCount = relevantFeedback.count
+        updated.backendName = settings.activeBackend.name
+        updated.modelName = settings.activeBackend.model.isEmpty
+            ? settings.activeBackend.kind.displayName
+            : settings.activeBackend.model
+
+        try? historyStore.save(entry: updated)
+        reloadHistory()
+    }
+
+    public func promoteFeedbackToProfileRule(_ ruleText: String, for entry: DictationEntry) {
+        settings.appendRuleToMatchingProfile(ruleText, for: entry.reconstructedContext())
+    }
+
     // MARK: - History Management
 
     public func reloadHistory() {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
+            let fetched: [DictationEntry]
             if trimmed.isEmpty {
-                historyEntries = try historyStore.fetchRecent(limit: 200, category: selectedCategoryFilter)
+                fetched = try historyStore.fetchRecent(limit: 200, category: selectedCategoryFilter)
             } else {
                 switch searchMode {
                 case .semantic:
-                    historyEntries = try historyStore.searchSemantic(
+                    fetched = try historyStore.searchSemantic(
                         query: trimmed,
                         limit: 50,
                         category: selectedCategoryFilter
                     )
                 case .keyword:
-                    historyEntries = try historyStore.searchKeyword(
+                    fetched = try historyStore.searchKeyword(
                         query: trimmed,
                         limit: 100,
                         category: selectedCategoryFilter
                     )
                 }
             }
+            historyEntries = applyReviewFilter(to: fetched)
+            feedbackExamples = (try? historyStore.fetchFeedbackExamples(limit: 100, category: nil)) ?? []
             stats = try historyStore.computeStats()
         } catch {
             statusBannerMessage = "History error: \(error.localizedDescription)"
+        }
+    }
+
+    private func applyReviewFilter(to entries: [DictationEntry]) -> [DictationEntry] {
+        switch selectedReviewFilter {
+        case .all:
+            return entries
+        case .withRichContext:
+            return entries.filter(\.hasCapturedAccessibilityDetails)
+        case .evaluated:
+            return entries.filter { $0.evaluation != nil }
+        case .needsAttention:
+            return entries.filter {
+                guard let rating = $0.evaluation?.rating else { return false }
+                return rating == .mixed || rating == .bad
+            }
+        case .unreviewed:
+            return entries.filter { $0.evaluation == nil }
         }
     }
 

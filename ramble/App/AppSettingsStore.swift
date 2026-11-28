@@ -11,6 +11,7 @@ public final class AppSettingsStore {
         static let backends = "ramble.backends"
         static let selectedBackendID = "ramble.selectedBackendID"
         static let writingProfiles = "ramble.writingProfiles"
+        static let evaluationRubrics = "ramble.evaluationRubrics"
         static let fallbackCleanup = "ramble.fallbackCleanup"
         static let autoInsertText = "ramble.autoInsertText"
         static let tursoSync = "ramble.tursoSync"
@@ -40,6 +41,10 @@ public final class AppSettingsStore {
 
     public var writingProfiles: [AppWritingProfile] {
         didSet { saveCodable(writingProfiles, key: Keys.writingProfiles) }
+    }
+
+    public var evaluationRubrics: [EvaluationRubric] {
+        didSet { saveCodable(evaluationRubrics, key: Keys.evaluationRubrics) }
     }
 
     public var useFallbackCleanupOnFailure: Bool {
@@ -85,6 +90,9 @@ public final class AppSettingsStore {
         self.writingProfiles = Self.loadCodable([AppWritingProfile].self, from: defaults, key: Keys.writingProfiles)
             ?? AppWritingProfile.defaults
 
+        self.evaluationRubrics = Self.loadCodable([EvaluationRubric].self, from: defaults, key: Keys.evaluationRubrics)
+            ?? EvaluationRubric.defaults
+
         if defaults.object(forKey: Keys.fallbackCleanup) != nil {
             self.useFallbackCleanupOnFailure = defaults.bool(forKey: Keys.fallbackCleanup)
         } else {
@@ -121,6 +129,21 @@ public final class AppSettingsStore {
         })
     }
 
+    public func activeRubrics(for context: CapturedAppContext) -> [EvaluationRubric] {
+        evaluationRubrics.filter { rubric in
+            guard rubric.isEnabled else { return false }
+            if let rubricBundle = rubric.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rubricBundle.isEmpty {
+                guard let contextBundle = context.bundleIdentifier else { return false }
+                return rubricBundle.caseInsensitiveCompare(contextBundle) == .orderedSame
+            }
+            if let targetCategory = rubric.targetCategory {
+                return targetCategory == context.category
+            }
+            return true
+        }
+    }
+
     public func upsertBackend(_ backend: AIBackendConfig) {
         if let idx = backends.firstIndex(where: { $0.id == backend.id }) {
             backends[idx] = backend
@@ -148,6 +171,44 @@ public final class AppSettingsStore {
 
     public func deleteProfile(id: UUID) {
         writingProfiles.removeAll { $0.id == id }
+    }
+
+    public func appendRuleToMatchingProfile(_ ruleText: String, for context: CapturedAppContext) {
+        let cleaned = ruleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+
+        if let matched = profile(for: context),
+           let idx = writingProfiles.firstIndex(where: { $0.id == matched.id }) {
+            let current = writingProfiles[idx].styleInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !current.contains(cleaned) {
+                writingProfiles[idx].styleInstruction = current.isEmpty ? cleaned : "\(current)\n- \(cleaned)"
+            }
+            return
+        }
+
+        let newProfile = AppWritingProfile(
+            bundleIdentifier: context.bundleIdentifier,
+            displayName: context.appName ?? context.category.displayName,
+            category: context.category,
+            styleInstruction: "\(context.category.defaultStyleInstruction)\n- \(cleaned)"
+        )
+        writingProfiles.append(newProfile)
+    }
+
+    public func upsertRubric(_ rubric: EvaluationRubric) {
+        if let idx = evaluationRubrics.firstIndex(where: { $0.id == rubric.id }) {
+            evaluationRubrics[idx] = rubric
+        } else {
+            evaluationRubrics.append(rubric)
+        }
+    }
+
+    public func deleteRubric(id: UUID) {
+        evaluationRubrics.removeAll { $0.id == id }
+    }
+
+    public func resetDefaultRubrics() {
+        evaluationRubrics = EvaluationRubric.defaults
     }
 
     // MARK: - Helpers

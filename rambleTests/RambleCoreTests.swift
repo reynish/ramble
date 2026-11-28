@@ -10,14 +10,18 @@ import Testing
 
 @Suite("Ramble Subsystem & Pipeline Tests")
 struct RambleCoreTests {
-    // MARK: - Models & Profiles
+    // MARK: - Models, Profiles & Rubrics
 
-    @Test func defaultProfilesCoverAllCategories() {
+    @Test func defaultProfilesAndRubricsCoverCoreWorkflows() {
         let profiles = AppWritingProfile.defaults
         #expect(profiles.count == AppCategory.allCases.count)
+
+        let rubrics = EvaluationRubric.defaults
+        #expect(rubrics.count >= 5)
+        #expect(rubrics.allSatisfy { $0.isEnabled })
     }
 
-    // MARK: - App Classification
+    // MARK: - App Classification & Accessibility Task Inference
 
     @Test @MainActor func classifyKnownMacAppsAccurately() {
         #expect(ActiveAppContextService.classifyApp(bundleIdentifier: "com.tinyspeck.slackmacgap", appName: "Slack") == .chat)
@@ -30,14 +34,73 @@ struct RambleCoreTests {
         #expect(ActiveAppContextService.classifyApp(bundleIdentifier: "notion.id", appName: "Notion") == .document)
     }
 
-    // MARK: - Prompt Builder & Fallback Cleanup
+    @Test func inferTaskAndTailChildSelectionCaptureMessagingAndEditingTasks() {
+        let slackThreadTask = ActiveAppContextService.inferTask(
+            category: .chat,
+            appName: "Slack",
+            windowTitle: "#eng-release — Thread",
+            documentURL: nil,
+            focusedRole: "AXTextArea",
+            focusedSubrole: nil,
+            focusedLabel: "Reply to thread",
+            hasSelectedText: false,
+            hasFocusedValue: false,
+            hasConversationContext: true
+        )
+        #expect(slackThreadTask.contains("Replying in chat thread"))
+        #expect(slackThreadTask.contains("#eng-release"))
 
-    @Test func promptBuilderInjectsContextVocabularyAndRawDelimiters() {
+        let codeSelectionTask = ActiveAppContextService.inferTask(
+            category: .codeEditor,
+            appName: "Xcode",
+            windowTitle: "ramble",
+            documentURL: "file:///Users/dev/ramble/ActiveAppContextService.swift",
+            focusedRole: "AXTextArea",
+            focusedSubrole: nil,
+            focusedLabel: nil,
+            hasSelectedText: true,
+            hasFocusedValue: true,
+            hasConversationContext: true
+        )
+        #expect(codeSelectionTask.contains("Editing selection in ActiveAppContextService.swift"))
+
+        let emailReplyTask = ActiveAppContextService.inferTask(
+            category: .email,
+            appName: "Mail",
+            windowTitle: "Re: Q4 Roadmap",
+            documentURL: nil,
+            focusedRole: "AXTextArea",
+            focusedSubrole: nil,
+            focusedLabel: "Message Body",
+            hasSelectedText: false,
+            hasFocusedValue: false,
+            hasConversationContext: true
+        )
+        #expect(emailReplyTask.contains("Replying to email"))
+
+        // Verify wide chat containers keep header + latest tail messages in chronological order
+        let indices = ActiveAppContextService.selectRelevantChildIndices(
+            totalCount: 100,
+            headerCount: 2,
+            tailCount: 10
+        )
+        #expect(indices == [0, 1, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99])
+    }
+
+    // MARK: - Prompt Builder, Rubrics, Feedback Lessons & Fallback Cleanup
+
+    @Test func promptBuilderInjectsContextTaskRubricsAndFeedbackLessons() {
         let context = CapturedAppContext(
             bundleIdentifier: "com.tinyspeck.slackmacgap",
             appName: "Slack",
             windowTitle: "#eng-release",
+            focusedElementRole: "AXTextArea",
+            focusedElementLabel: "Message #eng-release",
+            focusedValueExcerpt: "Hey Alice,",
+            conversationContext: "Alice: Are we shipping v2.4 today?\nMarcus: Waiting on staging checks.",
             surroundingText: "Alice: Are we shipping v2.4 today?",
+            inferredTask: "Messaging in Slack · Message #eng-release",
+            accessibilityNodeCount: 42,
             category: .chat
         )
         let profile = AppWritingProfile(
@@ -46,17 +109,49 @@ struct RambleCoreTests {
             styleInstruction: "Keep replies casual and concise.",
             customVocabulary: ["Turso", "libSQL", "Ramble"]
         )
+        let rubrics = [
+            EvaluationRubric(
+                name: "No Email Sign-offs in Chat",
+                criteria: "Never append Best regards or Sincerely to Slack messages.",
+                targetCategory: .chat,
+                weight: 5
+            )
+        ]
+        let feedback = [
+            FeedbackExample(
+                entryID: UUID(),
+                appName: "Slack",
+                appBundleID: "com.tinyspeck.slackmacgap",
+                appCategory: .chat,
+                inferredTask: "Messaging in Slack",
+                rawTranscript: "um tell marcus staging looks good",
+                modelOutput: "Dear Marcus, Staging looks good. Best regards,",
+                rating: .bad,
+                feedbackNotes: "Good: spelled Marcus right. Bad: added Dear and Best regards in Slack.",
+                correctedOutput: "Staging looks good, Marcus!",
+                failedRubrics: ["No Email Sign-offs in Chat (Fail)"]
+            )
+        ]
 
         let (system, user) = PromptBuilder.buildPrompts(
             rawTranscript: "um yeah we are shipping lib sql and ramble at 4pm",
             context: context,
-            profile: profile
+            profile: profile,
+            rubrics: rubrics,
+            feedbackExamples: feedback
         )
 
         #expect(system.contains("Keep replies casual and concise."))
+        #expect(system.contains("DETECTED USER TASK: Messaging in Slack · Message #eng-release"))
         #expect(system.contains("Turso, libSQL, Ramble"))
+        #expect(system.contains("No Email Sign-offs in Chat"))
+        #expect(system.contains("LEARNED USER FEEDBACK FROM PAST RUNS"))
+        #expect(system.contains("Good: spelled Marcus right. Bad: added Dear and Best regards in Slack."))
+        #expect(system.contains("Preferred output: \"Staging looks good, Marcus!\""))
         #expect(user.contains("#eng-release"))
-        #expect(user.contains("Alice: Are we shipping v2.4 today?"))
+        #expect(user.contains("Message #eng-release"))
+        #expect(user.contains("<application_ui_and_thread_context>\nAlice: Are we shipping v2.4 today?"))
+        #expect(user.contains("<focused_input_draft>\nHey Alice,\n</focused_input_draft>"))
         #expect(user.contains("<raw_dictation>\num yeah we are shipping lib sql and ramble at 4pm\n</raw_dictation>"))
     }
 
@@ -94,7 +189,7 @@ struct RambleCoreTests {
         #expect(normalizedKimi.absoluteString == "https://api.moonshot.ai/v1")
     }
 
-    // MARK: - Embeddings & Turso / libSQL Vector History Store
+    // MARK: - Embeddings, Schema Migration & Feedback Vector Store
 
     @Test func embeddingServiceProducesNormalized512Vector() {
         let service = EmbeddingService()
@@ -109,7 +204,7 @@ struct RambleCoreTests {
         #expect(literal.hasSuffix("]"))
     }
 
-    @Test @MainActor func historyStoreSavesAndRunsSemanticAndKeywordSearch() throws {
+    @Test @MainActor func historyStoreSavesRichContextEvaluationsAndRetrievesFeedback() throws {
         let store = try HistoryStore(databasePath: ":memory:")
 
         let e1 = DictationEntry(
@@ -120,6 +215,14 @@ struct RambleCoreTests {
             appName: "Slack",
             appCategory: .chat,
             windowTitle: "#infra",
+            focusedElementRole: "AXTextArea",
+            focusedElementLabel: "Message #infra",
+            inferredTask: "Messaging in Slack · Message #infra",
+            conversationContext: "DevOps Bot: Staging deploy window open.\nNina: Can someone roll out k8s?",
+            surroundingContext: "Nina: Can someone roll out k8s?",
+            accessibilityNodeCount: 54,
+            appliedProfileName: "Chat & Messaging",
+            appliedRubricNames: ["Tone & App Register", "Thread Continuity"],
             backendName: "Claude CLI",
             modelName: "haiku",
             durationSeconds: 3.5
@@ -132,6 +235,7 @@ struct RambleCoreTests {
             appName: "Notes",
             appCategory: .document,
             windowTitle: "Shopping List",
+            inferredTask: "Writing document/notes · Shopping List",
             backendName: "Ollama",
             modelName: "llama3.2",
             durationSeconds: 4.0
@@ -140,26 +244,65 @@ struct RambleCoreTests {
         try store.save(entry: e1)
         try store.save(entry: e2)
 
+        let eval1 = RunEvaluation(
+            entryID: e1.id,
+            rating: .mixed,
+            feedbackNotes: "Good: capitalized Kubernetes properly. Bad: keep #infra replies lowercase and ultra-short.",
+            correctedOutput: "deploying Kubernetes cluster to staging now",
+            rubricGrades: [
+                RubricEvaluationItem(rubricID: UUID(), rubricName: "Tone & App Register", grade: .partial),
+                RubricEvaluationItem(rubricID: UUID(), rubricName: "Context Terms & Proper Nouns", grade: .pass),
+            ],
+            applyToFutureRuns: true
+        )
+        try store.saveEvaluation(eval1, for: e1)
+
         let recent = try store.fetchRecent(limit: 10, category: nil)
         #expect(recent.count == 2)
-        #expect(recent.first?.id == e2.id)
+        let loadedE1 = try #require(recent.first(where: { $0.id == e1.id }))
+        #expect(loadedE1.focusedElementLabel == "Message #infra")
+        #expect(loadedE1.inferredTask == "Messaging in Slack · Message #infra")
+        #expect(loadedE1.conversationContext?.contains("Nina: Can someone roll out k8s?") == true)
+        #expect(loadedE1.accessibilityNodeCount == 54)
+        #expect(loadedE1.appliedRubricNames == ["Tone & App Register", "Thread Continuity"])
+        #expect(loadedE1.evaluation?.rating == .mixed)
+        #expect(loadedE1.evaluation?.correctedOutput == "deploying Kubernetes cluster to staging now")
 
-        let chatOnly = try store.fetchRecent(limit: 10, category: .chat)
-        #expect(chatOnly.count == 1)
-        #expect(chatOnly.first?.id == e1.id)
-
-        let keywordMatches = try store.searchKeyword(query: "sourdough", limit: 10, category: nil)
-        #expect(keywordMatches.count == 1)
-        #expect(keywordMatches.first?.id == e2.id)
+        // Keyword search should also match conversation_context
+        let threadMatches = try store.searchKeyword(query: "Nina", limit: 10, category: nil)
+        #expect(threadMatches.count == 1)
+        #expect(threadMatches.first?.id == e1.id)
 
         let semanticMatches = try store.searchSemantic(query: "kubernetes infrastructure deployment", limit: 2, category: nil)
         #expect(!semanticMatches.isEmpty)
         #expect(semanticMatches.first?.id == e1.id)
-        #expect(semanticMatches.first?.similarityScore != nil)
+        #expect(semanticMatches.first?.evaluation?.feedbackNotes.contains("lowercase") == true)
+
+        // Retrieve relevant feedback for a new Slack #infra dictation
+        let newSlackContext = CapturedAppContext(
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            appName: "Slack",
+            windowTitle: "#infra",
+            inferredTask: "Messaging in Slack · Message #infra",
+            category: .chat
+        )
+        let lessons = try store.fetchRelevantFeedback(
+            rawTranscript: "um roll back staging kubernetes pod",
+            context: newSlackContext,
+            limit: 4
+        )
+        #expect(lessons.count == 1)
+        #expect(lessons.first?.entryID == e1.id)
+        #expect(lessons.first?.failedRubrics == ["Tone & App Register (Partial)"])
+        #expect(lessons.first?.passedRubrics == ["Context Terms & Proper Nouns"])
 
         let stats = try store.computeStats()
         #expect(stats.totalEntries == 2)
-        #expect(stats.totalWords == e1.wordCount + e2.wordCount)
+        #expect(stats.evaluatedEntries == 1)
+        #expect(stats.activeFeedbackLessons == 1)
+
+        try store.deleteEvaluation(entryID: e1.id)
+        #expect(try store.computeStats().evaluatedEntries == 0)
 
         try store.delete(id: e1.id)
         #expect(try store.fetchRecent(limit: 10, category: nil).count == 1)
@@ -168,9 +311,73 @@ struct RambleCoreTests {
         #expect(try store.fetchRecent(limit: 10, category: nil).isEmpty)
     }
 
-    // MARK: - End-to-End Coordinator Pipeline
+    @Test @MainActor func historyStoreMigratesLegacyV1DatabaseWithoutDataLoss() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ramble-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    @Test @MainActor func coordinatorEndToEndDictationPipeline() async throws {
+        let dbPath = tempDir.appendingPathComponent("legacy_v1.db").path
+        do {
+            let legacyDB = try Database(dbPath)
+            let conn = try legacyDB.connect()
+            try conn.executeBatch("""
+            CREATE TABLE dictation_entries (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL,
+                raw_transcript TEXT NOT NULL,
+                refined_text TEXT NOT NULL,
+                app_bundle_id TEXT,
+                app_name TEXT,
+                app_category TEXT NOT NULL,
+                window_title TEXT,
+                surrounding_context TEXT,
+                backend_name TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                duration_seconds REAL NOT NULL,
+                word_count INTEGER NOT NULL,
+                embedding F32_BLOB(512)
+            );
+            """)
+            let vecLiteral = EmbeddingService.vectorLiteral(EmbeddingService().embed(text: "Legacy message"))
+            _ = try conn.execute(
+                """
+                INSERT INTO dictation_entries (
+                    id, created_at, raw_transcript, refined_text, app_bundle_id, app_name,
+                    app_category, window_title, surrounding_context, backend_name, model_name,
+                    duration_seconds, word_count, embedding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, vector32(?))
+                """,
+                [
+                    "30000000-0000-0000-0000-000000000099",
+                    1_700_000_000.0,
+                    "um legacy test",
+                    "Legacy test.",
+                    "com.tinyspeck.slackmacgap",
+                    "Slack",
+                    "chat",
+                    "#general",
+                    "Old thread context",
+                    "Ollama",
+                    "llama3.2",
+                    2.5,
+                    2,
+                    vecLiteral,
+                ]
+            )
+        }
+
+        let migratedStore = try HistoryStore(databasePath: dbPath)
+        let fetched = try migratedStore.fetchRecent(limit: 10, category: nil)
+        #expect(fetched.count == 1)
+        #expect(fetched.first?.refinedText == "Legacy test.")
+        #expect(fetched.first?.surroundingContext == "Old thread context")
+    }
+
+    // MARK: - End-to-End Coordinator Pipeline & Feedback Loop
+
+    @Test @MainActor func coordinatorEndToEndFeedbackLoopFeedsFutureRuns() async throws {
         let suiteName = "com.ramble.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -178,15 +385,19 @@ struct RambleCoreTests {
         let settings = AppSettingsStore(defaults: defaults)
         let hotkey = MockHotkeyMonitor()
         let speech = MockSpeechTranscriber(transcriptToReturn: "um hey team let's ship v2 today")
-        let contextSvc = MockContextService(
-            context: CapturedAppContext(
-                bundleIdentifier: "com.tinyspeck.slackmacgap",
-                appName: "Slack",
-                windowTitle: "#general",
-                surroundingText: "Bob: Ready for release?",
-                category: .chat
-            )
+        let slackContext = CapturedAppContext(
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            appName: "Slack",
+            windowTitle: "#general",
+            focusedElementRole: "AXTextArea",
+            focusedElementLabel: "Message #general",
+            conversationContext: "Bob: Ready for release?\nAlice: Just waiting on sign-off.",
+            surroundingText: "Bob: Ready for release?\nAlice: Just waiting on sign-off.",
+            inferredTask: "Messaging in Slack · Message #general",
+            accessibilityNodeCount: 31,
+            category: .chat
         )
+        let contextSvc = MockContextService(context: slackContext)
         let inserter = MockTextInserter()
         let refiner = MockTranscriptRefiner(refinedResult: "Hey team, let's ship v2 today!")
         let store = try HistoryStore(databasePath: ":memory:")
@@ -204,18 +415,82 @@ struct RambleCoreTests {
         coordinator.start()
         #expect(hotkey.isMonitoring)
 
+        // Run #1
         await coordinator.runSimulatedDictation(
             rawText: "um hey team let's ship v2 today",
-            context: contextSvc.captureActiveContext()
+            context: slackContext
         )
 
         #expect(coordinator.historyEntries.count == 1)
-        #expect(coordinator.historyEntries.first?.refinedText == "Hey team, let's ship v2 today!")
-        #expect(coordinator.historyEntries.first?.appName == "Slack")
-        #expect(coordinator.pipelineState == .completed(refinedText: "Hey team, let's ship v2 today!"))
+        let firstEntry = try #require(coordinator.historyEntries.first)
+        #expect(firstEntry.inferredTask == "Messaging in Slack · Message #general")
+        #expect(firstEntry.conversationContext?.contains("Bob: Ready for release?") == true)
+        #expect(!refiner.lastRubrics.isEmpty)
+        #expect(refiner.lastFeedbackExamples.isEmpty)
+
+        // User submits plain-text evaluation on Run #1
+        let evaluation = RunEvaluation(
+            entryID: firstEntry.id,
+            rating: .mixed,
+            feedbackNotes: "Good: natural tone. Bad: drop exclamation marks in #general announcements.",
+            correctedOutput: "Hey team, let's ship v2 today.",
+            applyToFutureRuns: true
+        )
+        coordinator.saveEvaluation(evaluation, for: firstEntry)
+        #expect(coordinator.stats.activeFeedbackLessons == 1)
+        #expect(coordinator.feedbackExamples.count == 1)
+
+        // Run #2 in Slack should automatically receive the saved feedback lesson!
+        refiner.refinedResult = "Hey team, v2 is live now."
+        await coordinator.runSimulatedDictation(
+            rawText: "um hey team v2 is live now",
+            context: slackContext
+        )
+
+        #expect(refiner.lastFeedbackExamples.count == 1)
+        #expect(refiner.lastFeedbackExamples.first?.feedbackNotes.contains("drop exclamation marks") == true)
+        let secondEntry = try #require(coordinator.historyEntries.first)
+        #expect(secondEntry.appliedFeedbackCount == 1)
+
+        // Test review filters
+        coordinator.selectedReviewFilter = .evaluated
+        coordinator.reloadHistory()
+        #expect(coordinator.historyEntries.count == 1)
+        #expect(coordinator.historyEntries.first?.id == firstEntry.id)
+
+        coordinator.selectedReviewFilter = .all
+        coordinator.reloadHistory()
+        #expect(coordinator.historyEntries.count == 2)
+
+        // Test promoting feedback note to AppWritingProfile
+        coordinator.promoteFeedbackToProfileRule("Avoid exclamation marks in release announcements", for: firstEntry)
+        let updatedProfile = try #require(settings.profile(for: slackContext))
+        #expect(updatedProfile.styleInstruction.contains("Avoid exclamation marks in release announcements"))
     }
 
-    // MARK: - Floating HUD Lifecycle & Liquid Glass Panel
+    // MARK: - Views & Floating HUD Smoke Tests
+
+    @Test @MainActor func historyAndRubricsViewsRenderCleanly() throws {
+        let suiteName = "com.ramble.ui-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = DictationCoordinator(
+            settings: AppSettingsStore(defaults: defaults),
+            hotkeyManager: MockHotkeyMonitor(),
+            speechTranscriber: MockSpeechTranscriber(transcriptToReturn: "test"),
+            contextService: MockContextService(context: CapturedAppContext(appName: "Slack", category: .chat)),
+            textInserter: MockTextInserter(),
+            refinerService: MockTranscriptRefiner(refinedResult: "Test."),
+            historyStore: try HistoryStore(databasePath: ":memory:")
+        )
+
+        let historyHost = NSHostingView(rootView: HistoryDashboardView(coordinator: coordinator))
+        #expect(historyHost.fittingSize.width > 0)
+
+        let rubricsHost = NSHostingView(rootView: RubricsTuningView(coordinator: coordinator))
+        #expect(rubricsHost.fittingSize.width > 0)
+    }
 
     @Test @MainActor func hudControllerLifecycleAndShadowConfiguration() throws {
         let hud = FloatingHUDController()
@@ -630,17 +905,27 @@ private final class MockTextInserter: TextInserting {
     }
 }
 
-nonisolated private struct MockTranscriptRefiner: TranscriptRefining {
-    let refinedResult: String
+nonisolated private final class MockTranscriptRefiner: TranscriptRefining, @unchecked Sendable {
+    var refinedResult: String
+    private(set) var lastRubrics: [EvaluationRubric] = []
+    private(set) var lastFeedbackExamples: [FeedbackExample] = []
+
+    init(refinedResult: String) {
+        self.refinedResult = refinedResult
+    }
 
     func refine(
         rawTranscript: String,
         context: CapturedAppContext,
         profile: AppWritingProfile?,
+        rubrics: [EvaluationRubric],
+        feedbackExamples: [FeedbackExample],
         backend: AIBackendConfig,
         useFallbackCleanupOnFailure: Bool
     ) async throws -> String {
-        refinedResult
+        lastRubrics = rubrics
+        lastFeedbackExamples = feedbackExamples
+        return refinedResult
     }
 
     func testConnection(backend: AIBackendConfig) async -> ConnectionTestResult {

@@ -64,9 +64,20 @@ nonisolated public struct CapturedAppContext: Codable, Equatable, Sendable {
     public var appName: String?
     public var processIdentifier: Int32?
     public var windowTitle: String?
+    public var documentURL: String?
     public var focusedElementRole: String?
+    public var focusedElementSubrole: String?
+    public var focusedElementLabel: String?
+    public var focusedValueExcerpt: String?
     public var selectedText: String?
+    /// Nearby UI / chat thread / document text collected from surrounding Accessibility nodes.
+    public var conversationContext: String?
+    /// Combined surrounding context (nearby thread/UI + focused input draft) for backward-compatible prompt & preview usage.
     public var surroundingText: String?
+    /// Human-readable summary of what task the user appears to be performing in the target app.
+    public var inferredTask: String?
+    /// Number of Accessibility nodes inspected during capture.
+    public var accessibilityNodeCount: Int
     public var category: AppCategory
 
     public init(
@@ -74,29 +85,41 @@ nonisolated public struct CapturedAppContext: Codable, Equatable, Sendable {
         appName: String? = nil,
         processIdentifier: Int32? = nil,
         windowTitle: String? = nil,
+        documentURL: String? = nil,
         focusedElementRole: String? = nil,
+        focusedElementSubrole: String? = nil,
+        focusedElementLabel: String? = nil,
+        focusedValueExcerpt: String? = nil,
         selectedText: String? = nil,
+        conversationContext: String? = nil,
         surroundingText: String? = nil,
+        inferredTask: String? = nil,
+        accessibilityNodeCount: Int = 0,
         category: AppCategory = .general
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.appName = appName
         self.processIdentifier = processIdentifier
         self.windowTitle = windowTitle
+        self.documentURL = documentURL
         self.focusedElementRole = focusedElementRole
+        self.focusedElementSubrole = focusedElementSubrole
+        self.focusedElementLabel = focusedElementLabel
+        self.focusedValueExcerpt = focusedValueExcerpt
         self.selectedText = selectedText
+        self.conversationContext = conversationContext
         self.surroundingText = surroundingText
+        self.inferredTask = inferredTask
+        self.accessibilityNodeCount = accessibilityNodeCount
         self.category = category
     }
 
     public var hasRichContext: Bool {
-        if let s = surroundingText, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
+        let candidates = [surroundingText, conversationContext, focusedValueExcerpt, selectedText, focusedElementLabel, documentURL]
+        return candidates.contains { value in
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !trimmed.isEmpty
         }
-        if let sel = selectedText, !sel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        return false
     }
 }
 
@@ -139,6 +162,254 @@ nonisolated public struct AppWritingProfile: Codable, Equatable, Identifiable, S
                 isEnabled: true
             )
         }
+    }
+}
+
+// MARK: - Evaluation Rubrics & Run Feedback
+
+nonisolated public struct EvaluationRubric: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var criteria: String
+    /// `nil` applies across all categories; non-nil scopes rubric to a specific app category.
+    public var targetCategory: AppCategory?
+    /// Optional bundle identifier scope (e.g. "com.tinyspeck.slackmacgap").
+    public var bundleIdentifier: String?
+    /// Relative importance from 1 (minor) to 5 (critical).
+    public var weight: Int
+    public var isEnabled: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        criteria: String,
+        targetCategory: AppCategory? = nil,
+        bundleIdentifier: String? = nil,
+        weight: Int = 4,
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.criteria = criteria
+        self.targetCategory = targetCategory
+        self.bundleIdentifier = bundleIdentifier
+        self.weight = min(5, max(1, weight))
+        self.isEnabled = isEnabled
+    }
+
+    public var scopeLabel: String {
+        if let bundle = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !bundle.isEmpty {
+            return bundle
+        }
+        if let targetCategory {
+            return targetCategory.displayName
+        }
+        return "All Apps"
+    }
+
+    public static var defaults: [EvaluationRubric] {
+        [
+            EvaluationRubric(
+                id: UUID(uuidString: "20000000-0000-0000-0000-000000000001")!,
+                name: "Tone & App Register",
+                criteria: "Match formality, brevity, and voice to the active app and user task (casual in messaging, polished in email, literal in terminal/code).",
+                targetCategory: nil,
+                weight: 4,
+                isEnabled: true
+            ),
+            EvaluationRubric(
+                id: UUID(uuidString: "20000000-0000-0000-0000-000000000002")!,
+                name: "Intent & Self-Correction Fidelity",
+                criteria: "Preserve speaker meaning and resolve mid-sentence revisions naturally without answering dictated questions or adding commentary.",
+                targetCategory: nil,
+                weight: 5,
+                isEnabled: true
+            ),
+            EvaluationRubric(
+                id: UUID(uuidString: "20000000-0000-0000-0000-000000000003")!,
+                name: "Context Terms & Proper Nouns",
+                criteria: "Use captured Accessibility context (chat participants, window title, selected text, code symbols) to spell names and terms accurately.",
+                targetCategory: nil,
+                weight: 5,
+                isEnabled: true
+            ),
+            EvaluationRubric(
+                id: UUID(uuidString: "20000000-0000-0000-0000-000000000004")!,
+                name: "Filler & Disfluency Cleanup",
+                criteria: "Remove spoken fillers (um, uh, like, you know), stutters, and false starts cleanly without over-rewriting the speaker's phrasing.",
+                targetCategory: nil,
+                weight: 3,
+                isEnabled: true
+            ),
+            EvaluationRubric(
+                id: UUID(uuidString: "20000000-0000-0000-0000-000000000005")!,
+                name: "Thread Continuity",
+                criteria: "Fit seamlessly into the active chat thread without echoing prior messages or adding stiff email salutations/sign-offs.",
+                targetCategory: .chat,
+                weight: 4,
+                isEnabled: true
+            ),
+        ]
+    }
+}
+
+nonisolated public enum EvaluationRating: String, Codable, CaseIterable, Identifiable, Sendable {
+    case good
+    case mixed
+    case bad
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .good: return "Good"
+        case .mixed: return "Needs Tweaks"
+        case .bad: return "Bad"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .good: return "hand.thumbsup.fill"
+        case .mixed: return "exclamationmark.bubble.fill"
+        case .bad: return "hand.thumbsdown.fill"
+        }
+    }
+}
+
+nonisolated public enum RubricGrade: String, Codable, CaseIterable, Identifiable, Sendable {
+    case pass
+    case partial
+    case fail
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .pass: return "Pass"
+        case .partial: return "Partial"
+        case .fail: return "Fail"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .pass: return "checkmark.circle.fill"
+        case .partial: return "minus.circle.fill"
+        case .fail: return "xmark.circle.fill"
+        }
+    }
+}
+
+nonisolated public struct RubricEvaluationItem: Codable, Equatable, Identifiable, Sendable {
+    public var rubricID: UUID
+    public var rubricName: String
+    public var grade: RubricGrade
+
+    public var id: UUID { rubricID }
+
+    public init(rubricID: UUID, rubricName: String, grade: RubricGrade) {
+        self.rubricID = rubricID
+        self.rubricName = rubricName
+        self.grade = grade
+    }
+}
+
+nonisolated public struct RunEvaluation: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var entryID: UUID
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var rating: EvaluationRating
+    /// Plain-text user feedback explaining what was good and/or bad in this run.
+    public var feedbackNotes: String
+    /// Optional corrected/ideal output provided by the user for few-shot tuning.
+    public var correctedOutput: String?
+    public var rubricGrades: [RubricEvaluationItem]
+    public var applyToFutureRuns: Bool
+
+    public init(
+        id: UUID = UUID(),
+        entryID: UUID,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        rating: EvaluationRating,
+        feedbackNotes: String,
+        correctedOutput: String? = nil,
+        rubricGrades: [RubricEvaluationItem] = [],
+        applyToFutureRuns: Bool = true
+    ) {
+        self.id = id
+        self.entryID = entryID
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.rating = rating
+        self.feedbackNotes = feedbackNotes
+        self.correctedOutput = correctedOutput
+        self.rubricGrades = rubricGrades
+        self.applyToFutureRuns = applyToFutureRuns
+    }
+
+    public var hasSubstantiveFeedback: Bool {
+        if !feedbackNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let corrected = correctedOutput, !corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return !rubricGrades.isEmpty
+    }
+}
+
+nonisolated public struct FeedbackExample: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var entryID: UUID
+    public var createdAt: Date
+    public var appName: String?
+    public var appBundleID: String?
+    public var appCategory: AppCategory
+    public var inferredTask: String?
+    public var rawTranscript: String
+    public var modelOutput: String
+    public var rating: EvaluationRating
+    public var feedbackNotes: String
+    public var correctedOutput: String?
+    public var failedRubrics: [String]
+    public var passedRubrics: [String]
+    public var relevanceScore: Double
+
+    public init(
+        id: UUID = UUID(),
+        entryID: UUID,
+        createdAt: Date = Date(),
+        appName: String? = nil,
+        appBundleID: String? = nil,
+        appCategory: AppCategory = .general,
+        inferredTask: String? = nil,
+        rawTranscript: String,
+        modelOutput: String,
+        rating: EvaluationRating,
+        feedbackNotes: String,
+        correctedOutput: String? = nil,
+        failedRubrics: [String] = [],
+        passedRubrics: [String] = [],
+        relevanceScore: Double = 0
+    ) {
+        self.id = id
+        self.entryID = entryID
+        self.createdAt = createdAt
+        self.appName = appName
+        self.appBundleID = appBundleID
+        self.appCategory = appCategory
+        self.inferredTask = inferredTask
+        self.rawTranscript = rawTranscript
+        self.modelOutput = modelOutput
+        self.rating = rating
+        self.feedbackNotes = feedbackNotes
+        self.correctedOutput = correctedOutput
+        self.failedRubrics = failedRubrics
+        self.passedRubrics = passedRubrics
+        self.relevanceScore = relevanceScore
     }
 }
 
@@ -423,13 +694,27 @@ nonisolated public struct DictationEntry: Codable, Equatable, Identifiable, Send
     public var appName: String?
     public var appCategory: AppCategory
     public var windowTitle: String?
+    public var documentURL: String?
+    public var focusedElementRole: String?
+    public var focusedElementLabel: String?
+    public var inferredTask: String?
+    public var selectedText: String?
+    public var focusedFieldContext: String?
+    public var conversationContext: String?
     public var surroundingContext: String?
+    public var accessibilityNodeCount: Int
+    public var appliedProfileName: String?
+    public var appliedStyleInstruction: String?
+    public var appliedRubricNames: [String]
+    public var appliedFeedbackCount: Int
     public var backendName: String
     public var modelName: String
     public var durationSeconds: Double
     public var wordCount: Int
     /// Optional semantic similarity score populated during vector search (`0.0 ... 1.0`).
     public var similarityScore: Double?
+    /// Optional user evaluation & plain-text feedback attached to this run.
+    public var evaluation: RunEvaluation?
 
     public init(
         id: UUID = UUID(),
@@ -440,12 +725,25 @@ nonisolated public struct DictationEntry: Codable, Equatable, Identifiable, Send
         appName: String? = nil,
         appCategory: AppCategory = .general,
         windowTitle: String? = nil,
+        documentURL: String? = nil,
+        focusedElementRole: String? = nil,
+        focusedElementLabel: String? = nil,
+        inferredTask: String? = nil,
+        selectedText: String? = nil,
+        focusedFieldContext: String? = nil,
+        conversationContext: String? = nil,
         surroundingContext: String? = nil,
+        accessibilityNodeCount: Int = 0,
+        appliedProfileName: String? = nil,
+        appliedStyleInstruction: String? = nil,
+        appliedRubricNames: [String] = [],
+        appliedFeedbackCount: Int = 0,
         backendName: String,
         modelName: String,
         durationSeconds: Double,
         wordCount: Int? = nil,
-        similarityScore: Double? = nil
+        similarityScore: Double? = nil,
+        evaluation: RunEvaluation? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -455,12 +753,58 @@ nonisolated public struct DictationEntry: Codable, Equatable, Identifiable, Send
         self.appName = appName
         self.appCategory = appCategory
         self.windowTitle = windowTitle
+        self.documentURL = documentURL
+        self.focusedElementRole = focusedElementRole
+        self.focusedElementLabel = focusedElementLabel
+        self.inferredTask = inferredTask
+        self.selectedText = selectedText
+        self.focusedFieldContext = focusedFieldContext
+        self.conversationContext = conversationContext
         self.surroundingContext = surroundingContext
+        self.accessibilityNodeCount = accessibilityNodeCount
+        self.appliedProfileName = appliedProfileName
+        self.appliedStyleInstruction = appliedStyleInstruction
+        self.appliedRubricNames = appliedRubricNames
+        self.appliedFeedbackCount = appliedFeedbackCount
         self.backendName = backendName
         self.modelName = modelName
         self.durationSeconds = durationSeconds
         self.wordCount = wordCount ?? refinedText.split(whereSeparator: \.isWhitespace).count
         self.similarityScore = similarityScore
+        self.evaluation = evaluation
+    }
+
+    public var hasCapturedAccessibilityDetails: Bool {
+        let texts = [
+            conversationContext,
+            surroundingContext,
+            focusedFieldContext,
+            selectedText,
+            focusedElementLabel,
+            documentURL,
+        ]
+        return texts.contains { value in
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !trimmed.isEmpty
+        }
+    }
+
+    public func reconstructedContext() -> CapturedAppContext {
+        CapturedAppContext(
+            bundleIdentifier: appBundleID,
+            appName: appName,
+            windowTitle: windowTitle,
+            documentURL: documentURL,
+            focusedElementRole: focusedElementRole,
+            focusedElementLabel: focusedElementLabel,
+            focusedValueExcerpt: focusedFieldContext,
+            selectedText: selectedText,
+            conversationContext: conversationContext,
+            surroundingText: surroundingContext,
+            inferredTask: inferredTask,
+            accessibilityNodeCount: accessibilityNodeCount,
+            category: appCategory
+        )
     }
 }
 
@@ -468,11 +812,21 @@ nonisolated public struct HistoryStats: Equatable, Sendable {
     public var totalEntries: Int
     public var totalWords: Int
     public var totalRecordingSeconds: Double
+    public var evaluatedEntries: Int
+    public var activeFeedbackLessons: Int
 
-    public init(totalEntries: Int = 0, totalWords: Int = 0, totalRecordingSeconds: Double = 0) {
+    public init(
+        totalEntries: Int = 0,
+        totalWords: Int = 0,
+        totalRecordingSeconds: Double = 0,
+        evaluatedEntries: Int = 0,
+        activeFeedbackLessons: Int = 0
+    ) {
         self.totalEntries = totalEntries
         self.totalWords = totalWords
         self.totalRecordingSeconds = totalRecordingSeconds
+        self.evaluatedEntries = evaluatedEntries
+        self.activeFeedbackLessons = activeFeedbackLessons
     }
 
     public var estimatedMinutesSaved: Double {

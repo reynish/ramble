@@ -1,8 +1,8 @@
 import Foundation
 import Libsql
 
-/// Persistent dictation history store backed by local libSQL (with optional Turso embedded-replica sync)
-/// and native `F32_BLOB(512)` DiskANN vector indexing for semantic search.
+/// Persistent dictation history & evaluation feedback store backed by local libSQL
+/// (with optional Turso embedded-replica sync) and native `F32_BLOB(512)` DiskANN vector indexing.
 @MainActor
 public final class HistoryStore: HistoryStoring {
     public let databasePath: String
@@ -11,6 +11,24 @@ public final class HistoryStore: HistoryStoring {
     private let connection: Connection
     private let embeddingService: any EmbeddingGenerating
     private let isRemoteSyncEnabled: Bool
+
+    private static let entrySelectColumns = """
+    id, created_at, raw_transcript, refined_text, app_bundle_id, app_name,
+    app_category, window_title, surrounding_context, backend_name, model_name,
+    duration_seconds, word_count, document_url, focused_element_role,
+    focused_element_label, inferred_task, selected_text, focused_field_context,
+    conversation_context, accessibility_node_count, applied_profile_name,
+    applied_style_instruction, applied_rubrics_json, applied_feedback_count
+    """
+
+    private static let qualifiedEntrySelectColumns = """
+    d.id, d.created_at, d.raw_transcript, d.refined_text, d.app_bundle_id, d.app_name,
+    d.app_category, d.window_title, d.surrounding_context, d.backend_name, d.model_name,
+    d.duration_seconds, d.word_count, d.document_url, d.focused_element_role,
+    d.focused_element_label, d.inferred_task, d.selected_text, d.focused_field_context,
+    d.conversation_context, d.accessibility_node_count, d.applied_profile_name,
+    d.applied_style_instruction, d.applied_rubrics_json, d.applied_feedback_count
+    """
 
     nonisolated public static func defaultDatabasePath() -> String {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -68,7 +86,7 @@ public final class HistoryStore: HistoryStoring {
         }
     }
 
-    // MARK: - Schema
+    // MARK: - Schema & Migrations
 
     private func initializeSchema() throws {
         let schemaSQL = """
@@ -87,29 +105,115 @@ public final class HistoryStore: HistoryStoring {
             model_name TEXT NOT NULL,
             duration_seconds REAL NOT NULL,
             word_count INTEGER NOT NULL,
+            document_url TEXT,
+            focused_element_role TEXT,
+            focused_element_label TEXT,
+            inferred_task TEXT,
+            selected_text TEXT,
+            focused_field_context TEXT,
+            conversation_context TEXT,
+            accessibility_node_count INTEGER NOT NULL DEFAULT 0,
+            applied_profile_name TEXT,
+            applied_style_instruction TEXT,
+            applied_rubrics_json TEXT NOT NULL DEFAULT '[]',
+            applied_feedback_count INTEGER NOT NULL DEFAULT 0,
             embedding F32_BLOB(512)
         );
         CREATE INDEX IF NOT EXISTS idx_dictation_created_at ON dictation_entries(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_dictation_embedding ON dictation_entries(libsql_vector_idx(embedding));
+
+        CREATE TABLE IF NOT EXISTS dictation_evaluations (
+            row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            entry_id TEXT NOT NULL UNIQUE,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            rating TEXT NOT NULL,
+            feedback_notes TEXT NOT NULL,
+            corrected_output TEXT,
+            rubric_grades_json TEXT NOT NULL DEFAULT '[]',
+            apply_to_future_runs INTEGER NOT NULL DEFAULT 1,
+            app_bundle_id TEXT,
+            app_name TEXT,
+            app_category TEXT NOT NULL,
+            inferred_task TEXT,
+            raw_transcript TEXT NOT NULL,
+            refined_text TEXT NOT NULL,
+            embedding F32_BLOB(512)
+        );
+        CREATE INDEX IF NOT EXISTS idx_eval_updated_at ON dictation_evaluations(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_eval_embedding ON dictation_evaluations(libsql_vector_idx(embedding));
         """
         try connection.executeBatch(schemaSQL)
+        try migrateExistingColumnsIfNeeded()
+    }
+
+    private func migrateExistingColumnsIfNeeded() throws {
+        let existingColumns = try existingColumnNames(in: "dictation_entries")
+        let requiredMigrations: [(name: String, definition: String)] = [
+            ("document_url", "TEXT"),
+            ("focused_element_role", "TEXT"),
+            ("focused_element_label", "TEXT"),
+            ("inferred_task", "TEXT"),
+            ("selected_text", "TEXT"),
+            ("focused_field_context", "TEXT"),
+            ("conversation_context", "TEXT"),
+            ("accessibility_node_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("applied_profile_name", "TEXT"),
+            ("applied_style_instruction", "TEXT"),
+            ("applied_rubrics_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("applied_feedback_count", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+
+        for column in requiredMigrations where !existingColumns.contains(column.name) {
+            try connection.execute(
+                "ALTER TABLE dictation_entries ADD COLUMN \(column.name) \(column.definition)",
+                []
+            )
+        }
+    }
+
+    private func existingColumnNames(in tableName: String) throws -> Set<String> {
+        let rows = try connection.query("PRAGMA table_info(\(tableName))", [])
+        var names = Set<String>()
+        for row in rows {
+            if let colName = try extractString(row, at: 1) {
+                names.insert(colName)
+            }
+        }
+        return names
     }
 
     // MARK: - HistoryStoring
 
     public func save(entry: DictationEntry) throws {
         try mapStorageError {
-            let embeddingInput = "\(entry.refinedText)\n\(entry.appName ?? "") \(entry.windowTitle ?? "")"
+            let embeddingInput = [
+                entry.refinedText,
+                entry.rawTranscript,
+                entry.appName ?? "",
+                entry.windowTitle ?? "",
+                entry.inferredTask ?? "",
+                entry.focusedElementLabel ?? "",
+            ]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
             let vector = embeddingService.embed(text: embeddingInput)
             let vectorText = EmbeddingService.vectorLiteral(vector)
+            let rubricsJSON = encodeJSONString(entry.appliedRubricNames) ?? "[]"
 
             let sql = """
             INSERT INTO dictation_entries (
                 id, created_at, raw_transcript, refined_text,
                 app_bundle_id, app_name, app_category, window_title, surrounding_context,
-                backend_name, model_name, duration_seconds, word_count, embedding
+                backend_name, model_name, duration_seconds, word_count,
+                document_url, focused_element_role, focused_element_label, inferred_task,
+                selected_text, focused_field_context, conversation_context,
+                accessibility_node_count, applied_profile_name, applied_style_instruction,
+                applied_rubrics_json, applied_feedback_count, embedding
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, vector32(?))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, vector32(?))
             ON CONFLICT(id) DO UPDATE SET
                 created_at = excluded.created_at,
                 raw_transcript = excluded.raw_transcript,
@@ -123,6 +227,18 @@ public final class HistoryStore: HistoryStoring {
                 model_name = excluded.model_name,
                 duration_seconds = excluded.duration_seconds,
                 word_count = excluded.word_count,
+                document_url = excluded.document_url,
+                focused_element_role = excluded.focused_element_role,
+                focused_element_label = excluded.focused_element_label,
+                inferred_task = excluded.inferred_task,
+                selected_text = excluded.selected_text,
+                focused_field_context = excluded.focused_field_context,
+                conversation_context = excluded.conversation_context,
+                accessibility_node_count = excluded.accessibility_node_count,
+                applied_profile_name = excluded.applied_profile_name,
+                applied_style_instruction = excluded.applied_style_instruction,
+                applied_rubrics_json = excluded.applied_rubrics_json,
+                applied_feedback_count = excluded.applied_feedback_count,
                 embedding = excluded.embedding
             """
 
@@ -140,10 +256,26 @@ public final class HistoryStore: HistoryStoring {
                 entry.modelName,
                 entry.durationSeconds,
                 entry.wordCount,
+                nullableText(entry.documentURL),
+                nullableText(entry.focusedElementRole),
+                nullableText(entry.focusedElementLabel),
+                nullableText(entry.inferredTask),
+                nullableText(entry.selectedText),
+                nullableText(entry.focusedFieldContext),
+                nullableText(entry.conversationContext),
+                entry.accessibilityNodeCount,
+                nullableText(entry.appliedProfileName),
+                nullableText(entry.appliedStyleInstruction),
+                rubricsJSON,
+                entry.appliedFeedbackCount,
                 vectorText,
             ]
 
             try connection.execute(sql, params)
+        }
+
+        if let evaluation = entry.evaluation {
+            try saveEvaluation(evaluation, for: entry)
         }
     }
 
@@ -152,9 +284,7 @@ public final class HistoryStore: HistoryStoring {
 
         return try mapStorageError {
             var sql = """
-            SELECT id, created_at, raw_transcript, refined_text, app_bundle_id, app_name,
-                   app_category, window_title, surrounding_context, backend_name, model_name,
-                   duration_seconds, word_count
+            SELECT \(Self.entrySelectColumns)
             FROM dictation_entries
             """
             var params: [ValueRepresentable] = []
@@ -168,7 +298,8 @@ public final class HistoryStore: HistoryStoring {
             params.append(limit)
 
             let rows = try connection.query(sql, params)
-            return try decodeEntries(from: rows, includesSimilarity: false)
+            let decoded = try decodeEntries(from: rows, includesSimilarity: false)
+            return try attachEvaluations(to: decoded)
         }
     }
 
@@ -182,19 +313,21 @@ public final class HistoryStore: HistoryStoring {
         return try mapStorageError {
             let escapedPattern = "%\(escapeLikePattern(trimmed))%"
             var sql = """
-            SELECT id, created_at, raw_transcript, refined_text, app_bundle_id, app_name,
-                   app_category, window_title, surrounding_context, backend_name, model_name,
-                   duration_seconds, word_count
+            SELECT \(Self.entrySelectColumns)
             FROM dictation_entries
             WHERE (
                 LOWER(refined_text) LIKE LOWER(?) ESCAPE '\\'
                 OR LOWER(raw_transcript) LIKE LOWER(?) ESCAPE '\\'
                 OR LOWER(COALESCE(app_name, '')) LIKE LOWER(?) ESCAPE '\\'
                 OR LOWER(COALESCE(window_title, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(inferred_task, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(conversation_context, '')) LIKE LOWER(?) ESCAPE '\\'
             )
             """
 
             var params: [ValueRepresentable] = [
+                escapedPattern,
+                escapedPattern,
                 escapedPattern,
                 escapedPattern,
                 escapedPattern,
@@ -210,7 +343,8 @@ public final class HistoryStore: HistoryStoring {
             params.append(limit)
 
             let rows = try connection.query(sql, params)
-            return try decodeEntries(from: rows, includesSimilarity: false)
+            let decoded = try decodeEntries(from: rows, includesSimilarity: false)
+            return try attachEvaluations(to: decoded)
         }
     }
 
@@ -228,14 +362,11 @@ public final class HistoryStore: HistoryStoring {
 
         let queryVector = embeddingService.embed(text: trimmed)
         let vectorText = EmbeddingService.vectorLiteral(queryVector)
-        // Over-fetch when filtering by category so top-k isn't exhausted by other categories.
         let candidateCount = category == nil ? limit : max(limit * 10, 200)
 
         do {
             var sql = """
-            SELECT d.id, d.created_at, d.raw_transcript, d.refined_text, d.app_bundle_id, d.app_name,
-                   d.app_category, d.window_title, d.surrounding_context, d.backend_name, d.model_name,
-                   d.duration_seconds, d.word_count,
+            SELECT \(Self.qualifiedEntrySelectColumns),
                    vector_distance_cos(d.embedding, vector32(?)) AS distance
             FROM vector_top_k('idx_dictation_embedding', vector32(?), ?) AS vt
             JOIN dictation_entries AS d ON d.row_id = vt.id
@@ -255,43 +386,249 @@ public final class HistoryStore: HistoryStoring {
             params.append(limit)
 
             let rows = try connection.query(sql, params)
-            return try decodeEntries(from: rows, includesSimilarity: true)
+            let decoded = try decodeEntries(from: rows, includesSimilarity: true)
+            return try attachEvaluations(to: decoded)
         } catch {
-            // Gracefully fall back if vector_top_k fails on an empty/uninitialized index.
             return try searchKeyword(query: trimmed, limit: limit, category: category)
         }
     }
 
+    // MARK: - Evaluations & Feedback Retrieval
+
+    public func saveEvaluation(_ evaluation: RunEvaluation, for entry: DictationEntry) throws {
+        try mapStorageError {
+            let embeddingInput = [
+                entry.rawTranscript,
+                entry.inferredTask ?? "",
+                entry.appName ?? "",
+                evaluation.feedbackNotes,
+                evaluation.correctedOutput ?? "",
+            ]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+            let vector = embeddingService.embed(text: embeddingInput)
+            let vectorText = EmbeddingService.vectorLiteral(vector)
+            let gradesJSON = encodeJSONString(evaluation.rubricGrades) ?? "[]"
+            let cleanedCorrected = evaluation.correctedOutput?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let sql = """
+            INSERT INTO dictation_evaluations (
+                id, entry_id, created_at, updated_at, rating, feedback_notes,
+                corrected_output, rubric_grades_json, apply_to_future_runs,
+                app_bundle_id, app_name, app_category, inferred_task,
+                raw_transcript, refined_text, embedding
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, vector32(?))
+            ON CONFLICT(entry_id) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                rating = excluded.rating,
+                feedback_notes = excluded.feedback_notes,
+                corrected_output = excluded.corrected_output,
+                rubric_grades_json = excluded.rubric_grades_json,
+                apply_to_future_runs = excluded.apply_to_future_runs,
+                app_bundle_id = excluded.app_bundle_id,
+                app_name = excluded.app_name,
+                app_category = excluded.app_category,
+                inferred_task = excluded.inferred_task,
+                raw_transcript = excluded.raw_transcript,
+                refined_text = excluded.refined_text,
+                embedding = excluded.embedding
+            """
+
+            let params: [ValueRepresentable] = [
+                evaluation.id.uuidString,
+                entry.id.uuidString,
+                evaluation.createdAt.timeIntervalSince1970,
+                evaluation.updatedAt.timeIntervalSince1970,
+                evaluation.rating.rawValue,
+                evaluation.feedbackNotes.trimmingCharacters(in: .whitespacesAndNewlines),
+                nullableText((cleanedCorrected?.isEmpty == false) ? cleanedCorrected : nil),
+                gradesJSON,
+                evaluation.applyToFutureRuns ? 1 : 0,
+                nullableText(entry.appBundleID),
+                nullableText(entry.appName),
+                entry.appCategory.rawValue,
+                nullableText(entry.inferredTask),
+                entry.rawTranscript,
+                entry.refinedText,
+                vectorText,
+            ]
+
+            try connection.execute(sql, params)
+        }
+    }
+
+    public func deleteEvaluation(entryID: UUID) throws {
+        try mapStorageError {
+            try connection.execute(
+                "DELETE FROM dictation_evaluations WHERE entry_id = ?",
+                [entryID.uuidString]
+            )
+        }
+    }
+
+    public func fetchFeedbackExamples(limit: Int, category: AppCategory?) throws -> [FeedbackExample] {
+        guard limit > 0 else { return [] }
+
+        return try mapStorageError {
+            var sql = """
+            SELECT id, entry_id, updated_at, rating, feedback_notes, corrected_output,
+                   rubric_grades_json, apply_to_future_runs, app_bundle_id, app_name,
+                   app_category, inferred_task, raw_transcript, refined_text
+            FROM dictation_evaluations
+            """
+            var params: [ValueRepresentable] = []
+
+            if let category {
+                sql += "\nWHERE app_category = ?"
+                params.append(category.rawValue)
+            }
+
+            sql += "\nORDER BY updated_at DESC\nLIMIT ?"
+            params.append(limit)
+
+            let rows = try connection.query(sql, params)
+            return try decodeFeedbackExamples(from: rows, includesDistance: false)
+        }
+    }
+
+    public func fetchRelevantFeedback(
+        rawTranscript: String,
+        context: CapturedAppContext,
+        limit: Int
+    ) throws -> [FeedbackExample] {
+        guard limit > 0 else { return [] }
+
+        let queryText = [
+            rawTranscript,
+            context.inferredTask ?? "",
+            context.appName ?? "",
+            context.windowTitle ?? "",
+            context.focusedElementLabel ?? "",
+        ]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
+
+        let queryVector = embeddingService.embed(text: queryText)
+        let vectorText = EmbeddingService.vectorLiteral(queryVector)
+
+        let candidates: [FeedbackExample] = try mapStorageError {
+            do {
+                let sql = """
+                SELECT id, entry_id, updated_at, rating, feedback_notes, corrected_output,
+                       rubric_grades_json, apply_to_future_runs, app_bundle_id, app_name,
+                       app_category, inferred_task, raw_transcript, refined_text,
+                       vector_distance_cos(embedding, vector32(?)) AS distance
+                FROM dictation_evaluations
+                WHERE apply_to_future_runs = 1
+                ORDER BY updated_at DESC
+                LIMIT 100
+                """
+                let rows = try connection.query(sql, [vectorText])
+                return try decodeFeedbackExamples(from: rows, includesDistance: true)
+            } catch {
+                let sql = """
+                SELECT id, entry_id, updated_at, rating, feedback_notes, corrected_output,
+                       rubric_grades_json, apply_to_future_runs, app_bundle_id, app_name,
+                       app_category, inferred_task, raw_transcript, refined_text
+                FROM dictation_evaluations
+                WHERE apply_to_future_runs = 1
+                ORDER BY updated_at DESC
+                LIMIT 100
+                """
+                let rows = try connection.query(sql, [])
+                return try decodeFeedbackExamples(from: rows, includesDistance: false)
+            }
+        }
+
+        let targetBundle = context.bundleIdentifier?.lowercased()
+        let scored = candidates.compactMap { item -> FeedbackExample? in
+            let hasNotes = !item.feedbackNotes.isEmpty
+            let hasCorrection = (item.correctedOutput?.isEmpty == false)
+            let hasRubricSignal = !item.failedRubrics.isEmpty || !item.passedRubrics.isEmpty
+            let isApprovedExample = (item.rating == .good)
+            guard hasNotes || hasCorrection || hasRubricSignal || isApprovedExample else {
+                return nil
+            }
+
+            var score = item.relevanceScore
+            if let targetBundle,
+               !targetBundle.isEmpty,
+               item.appBundleID?.lowercased() == targetBundle {
+                score += 0.35
+            }
+            if item.appCategory == context.category {
+                score += 0.20
+            }
+            if hasNotes || hasCorrection {
+                score += 0.15
+            }
+
+            var updated = item
+            updated.relevanceScore = score
+            return updated
+        }
+
+        let sorted = scored.sorted { lhs, rhs in
+            if abs(lhs.relevanceScore - rhs.relevanceScore) > 0.01 {
+                return lhs.relevanceScore > rhs.relevanceScore
+            }
+            return lhs.createdAt > rhs.createdAt
+        }
+
+        return Array(sorted.prefix(limit))
+    }
+
     public func delete(id: UUID) throws {
         try mapStorageError {
+            try connection.execute("DELETE FROM dictation_evaluations WHERE entry_id = ?", [id.uuidString])
             try connection.execute("DELETE FROM dictation_entries WHERE id = ?", [id.uuidString])
         }
     }
 
     public func clearAll() throws {
         try mapStorageError {
+            try connection.execute("DELETE FROM dictation_evaluations", [])
             try connection.execute("DELETE FROM dictation_entries", [])
         }
     }
 
     public func computeStats() throws -> HistoryStats {
         try mapStorageError {
-            let sql = """
-            SELECT COUNT(*), COALESCE(SUM(word_count), 0), COALESCE(SUM(duration_seconds), 0.0)
-            FROM dictation_entries
-            """
-            let rows = try connection.query(sql, [])
-            for row in rows {
-                let totalEntries = try extractInt(row, at: 0)
-                let totalWords = try extractInt(row, at: 1)
-                let totalSeconds = try extractDouble(row, at: 2)
-                return HistoryStats(
-                    totalEntries: totalEntries,
-                    totalWords: totalWords,
-                    totalRecordingSeconds: totalSeconds
-                )
+            var totalEntries = 0
+            var totalWords = 0
+            var totalSeconds = 0.0
+            var evaluatedCount = 0
+            var activeLessonsCount = 0
+
+            let entryRows = try connection.query(
+                "SELECT COUNT(*), COALESCE(SUM(word_count), 0), COALESCE(SUM(duration_seconds), 0.0) FROM dictation_entries",
+                []
+            )
+            for row in entryRows {
+                totalEntries = try extractInt(row, at: 0)
+                totalWords = try extractInt(row, at: 1)
+                totalSeconds = try extractDouble(row, at: 2)
             }
-            return HistoryStats()
+
+            let evalRows = try connection.query(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN apply_to_future_runs = 1 THEN 1 ELSE 0 END), 0) FROM dictation_evaluations",
+                []
+            )
+            for row in evalRows {
+                evaluatedCount = try extractInt(row, at: 0)
+                activeLessonsCount = try extractInt(row, at: 1)
+            }
+
+            return HistoryStats(
+                totalEntries: totalEntries,
+                totalWords: totalWords,
+                totalRecordingSeconds: totalSeconds,
+                evaluatedEntries: evaluatedCount,
+                activeFeedbackLessons: activeLessonsCount
+            )
         }
     }
 
@@ -315,6 +652,55 @@ public final class HistoryStore: HistoryStoring {
         }
     }
 
+    private func attachEvaluations(to entries: [DictationEntry]) throws -> [DictationEntry] {
+        guard !entries.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: entries.count).joined(separator: ", ")
+        let sql = """
+        SELECT id, entry_id, created_at, updated_at, rating, feedback_notes,
+               corrected_output, rubric_grades_json, apply_to_future_runs
+        FROM dictation_evaluations
+        WHERE entry_id IN (\(placeholders))
+        """
+        let params: [ValueRepresentable] = entries.map { $0.id.uuidString as ValueRepresentable }
+        let rows = try connection.query(sql, params)
+
+        var evaluationsByEntryID: [UUID: RunEvaluation] = [:]
+        for row in rows {
+            let id = UUID(uuidString: try extractString(row, at: 0) ?? "") ?? UUID()
+            guard let entryIDStr = try extractString(row, at: 1),
+                  let entryID = UUID(uuidString: entryIDStr) else {
+                continue
+            }
+            let createdAt = Date(timeIntervalSince1970: try extractDouble(row, at: 2))
+            let updatedAt = Date(timeIntervalSince1970: try extractDouble(row, at: 3))
+            let ratingRaw = try extractString(row, at: 4) ?? EvaluationRating.good.rawValue
+            let rating = EvaluationRating(rawValue: ratingRaw) ?? .good
+            let feedbackNotes = try extractString(row, at: 5) ?? ""
+            let correctedOutput = try extractString(row, at: 6)
+            let gradesJSON = try extractString(row, at: 7) ?? "[]"
+            let applyToFuture = (try extractInt(row, at: 8)) != 0
+            let grades = decodeJSON([RubricEvaluationItem].self, from: gradesJSON) ?? []
+
+            evaluationsByEntryID[entryID] = RunEvaluation(
+                id: id,
+                entryID: entryID,
+                createdAt: createdAt,
+                updatedAt: updatedAt,
+                rating: rating,
+                feedbackNotes: feedbackNotes,
+                correctedOutput: correctedOutput,
+                rubricGrades: grades,
+                applyToFutureRuns: applyToFuture
+            )
+        }
+
+        return entries.map { entry in
+            var copy = entry
+            copy.evaluation = evaluationsByEntryID[entry.id]
+            return copy
+        }
+    }
+
     private func decodeEntries<S: Sequence>(from rows: S, includesSimilarity: Bool) throws -> [DictationEntry] where S.Element == Row {
         var entries: [DictationEntry] = []
         for row in rows {
@@ -333,10 +719,24 @@ public final class HistoryStore: HistoryStoring {
             let modelName = try extractString(row, at: 10) ?? ""
             let durationSeconds = try extractDouble(row, at: 11)
             let wordCount = try extractInt(row, at: 12)
+            let documentURL = try extractString(row, at: 13)
+            let focusedElementRole = try extractString(row, at: 14)
+            let focusedElementLabel = try extractString(row, at: 15)
+            let inferredTask = try extractString(row, at: 16)
+            let selectedText = try extractString(row, at: 17)
+            let focusedFieldContext = try extractString(row, at: 18)
+            let conversationContext = try extractString(row, at: 19)
+            let accessibilityNodeCount = try extractInt(row, at: 20)
+            let appliedProfileName = try extractString(row, at: 21)
+            let appliedStyleInstruction = try extractString(row, at: 22)
+            let appliedRubricsJSON = try extractString(row, at: 23) ?? "[]"
+            let appliedFeedbackCount = try extractInt(row, at: 24)
+
+            let appliedRubricNames = decodeJSON([String].self, from: appliedRubricsJSON) ?? []
 
             let similarityScore: Double?
             if includesSimilarity {
-                let distance = try extractDouble(row, at: 13)
+                let distance = try extractDouble(row, at: 25)
                 if distance.isFinite {
                     similarityScore = max(0.0, min(1.0, 1.0 - distance))
                 } else {
@@ -356,7 +756,19 @@ public final class HistoryStore: HistoryStoring {
                     appName: appName,
                     appCategory: category,
                     windowTitle: windowTitle,
+                    documentURL: documentURL,
+                    focusedElementRole: focusedElementRole,
+                    focusedElementLabel: focusedElementLabel,
+                    inferredTask: inferredTask,
+                    selectedText: selectedText,
+                    focusedFieldContext: focusedFieldContext,
+                    conversationContext: conversationContext,
                     surroundingContext: surroundingContext,
+                    accessibilityNodeCount: accessibilityNodeCount,
+                    appliedProfileName: appliedProfileName,
+                    appliedStyleInstruction: appliedStyleInstruction,
+                    appliedRubricNames: appliedRubricNames,
+                    appliedFeedbackCount: appliedFeedbackCount,
                     backendName: backendName,
                     modelName: modelName,
                     durationSeconds: durationSeconds,
@@ -366,6 +778,74 @@ public final class HistoryStore: HistoryStoring {
             )
         }
         return entries
+    }
+
+    private func decodeFeedbackExamples<S: Sequence>(from rows: S, includesDistance: Bool) throws -> [FeedbackExample] where S.Element == Row {
+        var items: [FeedbackExample] = []
+        for row in rows {
+            let id = UUID(uuidString: try extractString(row, at: 0) ?? "") ?? UUID()
+            let entryID = UUID(uuidString: try extractString(row, at: 1) ?? "") ?? UUID()
+            let updatedAt = Date(timeIntervalSince1970: try extractDouble(row, at: 2))
+            let ratingRaw = try extractString(row, at: 3) ?? EvaluationRating.good.rawValue
+            let rating = EvaluationRating(rawValue: ratingRaw) ?? .good
+            let feedbackNotes = try extractString(row, at: 4) ?? ""
+            let correctedOutput = try extractString(row, at: 5)
+            let gradesJSON = try extractString(row, at: 6) ?? "[]"
+            let appBundleID = try extractString(row, at: 8)
+            let appName = try extractString(row, at: 9)
+            let categoryRaw = try extractString(row, at: 10) ?? AppCategory.general.rawValue
+            let category = AppCategory(rawValue: categoryRaw) ?? .general
+            let inferredTask = try extractString(row, at: 11)
+            let rawTranscript = try extractString(row, at: 12) ?? ""
+            let refinedText = try extractString(row, at: 13) ?? ""
+
+            let grades = decodeJSON([RubricEvaluationItem].self, from: gradesJSON) ?? []
+            let failedRubrics = grades
+                .filter { $0.grade == .fail || $0.grade == .partial }
+                .map { "\($0.rubricName) (\($0.grade.displayName))" }
+            let passedRubrics = grades
+                .filter { $0.grade == .pass }
+                .map(\.rubricName)
+
+            let similarity: Double
+            if includesDistance {
+                let distance = try extractDouble(row, at: 14)
+                similarity = distance.isFinite ? max(0.0, min(1.0, 1.0 - distance)) : 0.5
+            } else {
+                similarity = 0.5
+            }
+
+            items.append(
+                FeedbackExample(
+                    id: id,
+                    entryID: entryID,
+                    createdAt: updatedAt,
+                    appName: appName,
+                    appBundleID: appBundleID,
+                    appCategory: category,
+                    inferredTask: inferredTask,
+                    rawTranscript: rawTranscript,
+                    modelOutput: refinedText,
+                    rating: rating,
+                    feedbackNotes: feedbackNotes,
+                    correctedOutput: correctedOutput,
+                    failedRubrics: failedRubrics,
+                    passedRubrics: passedRubrics,
+                    relevanceScore: similarity
+                )
+            )
+        }
+        return items
+    }
+
+    private func encodeJSONString<T: Encodable>(_ value: T) -> String? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func decodeJSON<T: Decodable>(_ type: T.Type, from json: String) -> T? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
     }
 
     private func nullableText(_ value: String?) -> ValueRepresentable {
