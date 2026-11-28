@@ -1,17 +1,13 @@
 import SwiftUI
-import Playgrounds
 
-struct ContentView: View {
-    var body: some View {
-        Text("Hello, world!")
-            .padding()
+public struct ContentView: View {
+    @Bindable public var coordinator: DictationCoordinator
+
+    public init(coordinator: DictationCoordinator) {
+        self.coordinator = coordinator
     }
-}
 
-#Preview {
-    ContentView()
-}
-
-#Playground {
-    _ = 1 + 2
+    public var body: some View {
+        MainDashboardView(coordinator: coordinator)
+    }
 }

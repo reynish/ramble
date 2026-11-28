@@ -1,0 +1,20 @@
+# Xcode & SwiftPM
+build/
+DerivedData/
+.spm-cache/
+.build/
+xcuserdata/
+*.moved-aside
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Packaging staging
+dist/
+dmg-staging/
+*.dmg
+*.zip
+SHA256SUMS.txt
+
+# macOS
+.DS_Store

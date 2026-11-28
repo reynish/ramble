@@ -1,0 +1,97 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag to publish (e.g. v1.0.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, Package & Release
+    runs-on: xcode-27
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.2
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+
+      - name: Cache SPM packages
+        uses: actions/cache@v4
+        with:
+          path: .spm-cache
+          key: ${{ runner.os }}-spm-${{ hashFiles('**/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Build Release
+        run: >-
+          xcodebuild
+          -project ramble.xcodeproj
+          -scheme ramble
+          -configuration Release
+          -destination 'platform=macOS,arch=arm64'
+          -clonedSourcePackagesDirPath .spm-cache
+          -derivedDataPath build
+          CODE_SIGN_IDENTITY="-"
+          DEVELOPMENT_TEAM=""
+          build
+
+      - name: Package app
+        run: |
+          set -euo pipefail
+          mkdir -p dist dmg-staging
+
+          # Copy the built app and ad-hoc sign it
+          ditto build/Build/Products/Release/ramble.app dist/Ramble.app
+          codesign --force --deep --sign - dist/Ramble.app
+
+          # Zip
+          ditto -c -k --keepParent dist/Ramble.app Ramble-macOS-arm64.zip
+
+          # DMG with /Applications symlink
+          ditto dist/Ramble.app dmg-staging/Ramble.app
+          ln -s /Applications dmg-staging/Applications
+          hdiutil create -volname "Ramble" -srcfolder dmg-staging -ov -format UDZO Ramble-macOS-arm64.dmg
+
+          # Checksums
+          shasum -a 256 Ramble-macOS-arm64.zip Ramble-macOS-arm64.dmg > SHA256SUMS.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ramble-macOS-arm64
+          path: |
+            Ramble-macOS-arm64.zip
+            Ramble-macOS-arm64.dmg
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          echo "Publishing release for tag: $TAG"
+          gh release view "$TAG" || gh release create "$TAG" --generate-notes --title "Ramble $TAG"
+          gh release upload "$TAG" Ramble-macOS-arm64.zip Ramble-macOS-arm64.dmg SHA256SUMS.txt --clobber
