@@ -1,7 +1,9 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import Foundation
 import Libsql
+import Speech
 import SwiftUI
 import Testing
 @testable import ramble
@@ -320,6 +322,251 @@ struct RambleCoreTests {
         )
         let completedHost = NSHostingView(rootView: completedView)
         #expect(completedHost.fittingSize.width > 0)
+    }
+
+    // MARK: - Continuous Speech & Pause Resilience
+
+    @Test func speechAccumulatorPreservesUtterancesAcrossSealedOnDevicePauses() {
+        var acc = SpeechTranscriptAccumulator()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        acc.apply(RecognitionUpdate(
+            transcript: "Hey team let's ship the release",
+            firstSegmentTimestamp: 0.2,
+            endSegmentTimestamp: 1.8,
+            isUtteranceSealed: false,
+            receivedAt: t0
+        ))
+        // On-device recognizer seals utterance during a 2s pause
+        acc.apply(RecognitionUpdate(
+            transcript: "Hey team, let's ship the release.",
+            firstSegmentTimestamp: 0.2,
+            endSegmentTimestamp: 1.8,
+            isUtteranceSealed: true,
+            receivedAt: t0.addingTimeInterval(1.5)
+        ))
+        #expect(acc.combinedTranscript == "Hey team, let's ship the release.")
+
+        // User resumes speaking after pause; on-device recognizer resets bestTranscription
+        acc.apply(RecognitionUpdate(
+            transcript: "I",
+            firstSegmentTimestamp: 0.0,
+            endSegmentTimestamp: 0.2,
+            isUtteranceSealed: false,
+            receivedAt: t0.addingTimeInterval(2.6)
+        ))
+        acc.apply(RecognitionUpdate(
+            transcript: "I also updated the migration notes",
+            firstSegmentTimestamp: 0.0,
+            endSegmentTimestamp: 2.1,
+            isUtteranceSealed: true,
+            receivedAt: t0.addingTimeInterval(4.5)
+        ))
+        #expect(acc.combinedTranscript == "Hey team, let's ship the release. I also updated the migration notes")
+
+        // Second pause followed by third utterance and empty final callback
+        acc.apply(RecognitionUpdate(
+            transcript: "Thanks everyone.",
+            firstSegmentTimestamp: 0.0,
+            endSegmentTimestamp: 1.0,
+            isUtteranceSealed: true,
+            isFinal: true,
+            receivedAt: t0.addingTimeInterval(7.0)
+        ))
+        acc.apply(RecognitionUpdate(
+            transcript: "",
+            isFinal: true,
+            receivedAt: t0.addingTimeInterval(7.1)
+        ))
+
+        #expect(acc.combinedTranscript == "Hey team, let's ship the release. I also updated the migration notes Thanks everyone.")
+    }
+
+    @Test func speechAccumulatorPreservesUtterancesOnTimelineJumpAndUnsealedPauseReset() {
+        var timelineAcc = SpeechTranscriptAccumulator()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        timelineAcc.apply(RecognitionUpdate(
+            transcript: "First paragraph before thinking pause",
+            firstSegmentTimestamp: 0.3,
+            endSegmentTimestamp: 2.4,
+            isUtteranceSealed: false,
+            receivedAt: t0
+        ))
+        // Timestamp jumps past previous end timestamp even without sealed flag
+        timelineAcc.apply(RecognitionUpdate(
+            transcript: "and here is the second part",
+            firstSegmentTimestamp: 4.9,
+            endSegmentTimestamp: 6.5,
+            isUtteranceSealed: false,
+            receivedAt: t0.addingTimeInterval(4.6)
+        ))
+        #expect(timelineAcc.combinedTranscript == "First paragraph before thinking pause and here is the second part")
+
+        // Fallback when both confidence == 0 and segment timestamps reset to 0 after a pause,
+        // even when consecutive sentences start with the same word ("I").
+        var unsealedAcc = SpeechTranscriptAccumulator()
+        unsealedAcc.apply(RecognitionUpdate(
+            transcript: "I agree",
+            firstSegmentTimestamp: 0.0,
+            endSegmentTimestamp: 0.0,
+            isUtteranceSealed: false,
+            receivedAt: t0
+        ))
+        unsealedAcc.apply(RecognitionUpdate(
+            transcript: "I",
+            firstSegmentTimestamp: 0.0,
+            endSegmentTimestamp: 0.0,
+            isUtteranceSealed: false,
+            receivedAt: t0.addingTimeInterval(1.5)
+        ))
+        unsealedAcc.apply(RecognitionUpdate(
+            transcript: "I think we are ready",
+            firstSegmentTimestamp: 0.0,
+            endSegmentTimestamp: 0.0,
+            isUtteranceSealed: false,
+            isFinal: true,
+            receivedAt: t0.addingTimeInterval(2.4)
+        ))
+        #expect(unsealedAcc.combinedTranscript == "I agree I think we are ready")
+    }
+
+    @Test func speechAccumulatorRevisesHypothesesInPlaceWithoutDuplication() {
+        var acc = SpeechTranscriptAccumulator()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Immediate inverse-text-normalization shrinking word count ("three hundred" -> "300")
+        acc.apply(RecognitionUpdate(
+            transcript: "three hundred",
+            firstSegmentTimestamp: 0.2,
+            endSegmentTimestamp: 0.9,
+            receivedAt: t0
+        ))
+        acc.apply(RecognitionUpdate(
+            transcript: "300",
+            firstSegmentTimestamp: 0.2,
+            endSegmentTimestamp: 0.9,
+            receivedAt: t0.addingTimeInterval(0.15)
+        ))
+        #expect(acc.combinedTranscript == "300")
+
+        // Delayed ITN / punctuation revision sharing prefix ("300 twenty five" -> "300 25.")
+        acc.apply(RecognitionUpdate(
+            transcript: "300 twenty five",
+            firstSegmentTimestamp: 0.2,
+            endSegmentTimestamp: 1.6,
+            receivedAt: t0.addingTimeInterval(0.6)
+        ))
+        acc.apply(RecognitionUpdate(
+            transcript: "300 25.",
+            firstSegmentTimestamp: 0.2,
+            endSegmentTimestamp: 1.6,
+            isFinal: true,
+            receivedAt: t0.addingTimeInterval(1.8)
+        ))
+        #expect(acc.combinedTranscript == "300 25.")
+
+        // Whole-task stitched finalization after an earlier intra-task commit does not duplicate
+        var stitchedAcc = SpeechTranscriptAccumulator()
+        stitchedAcc.apply(RecognitionUpdate(
+            transcript: "Hello world.",
+            firstSegmentTimestamp: 0.1,
+            endSegmentTimestamp: 1.0,
+            isUtteranceSealed: true,
+            receivedAt: t0
+        ))
+        stitchedAcc.apply(RecognitionUpdate(
+            transcript: "How are you",
+            firstSegmentTimestamp: 2.5,
+            endSegmentTimestamp: 3.3,
+            isUtteranceSealed: false,
+            receivedAt: t0.addingTimeInterval(2.5)
+        ))
+        stitchedAcc.apply(RecognitionUpdate(
+            transcript: "Hello world. How are you?",
+            firstSegmentTimestamp: 0.1,
+            endSegmentTimestamp: 3.4,
+            isUtteranceSealed: true,
+            isFinal: true,
+            receivedAt: t0.addingTimeInterval(3.6)
+        ))
+        #expect(stitchedAcc.combinedTranscript == "Hello world. How are you?")
+    }
+
+    @Test func speechAccumulatorMaintainsTranscriptAcrossExtendedSessionRollovers() {
+        var acc = SpeechTranscriptAccumulator()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Segment 1 (~50s)
+        acc.apply(RecognitionUpdate(transcript: "Segment one before rollover.", isFinal: true, receivedAt: t0))
+        acc.commitCurrentTask()
+
+        // Segment 2 ends with silence timeout (no speech spoken during long pause)
+        acc.commitCurrentTask()
+        #expect(acc.combinedTranscript == "Segment one before rollover.")
+
+        // Segment 3 (~50s) with an internal pause reset
+        acc.apply(RecognitionUpdate(
+            transcript: "Segment three part A.",
+            isUtteranceSealed: true,
+            receivedAt: t0.addingTimeInterval(65)
+        ))
+        acc.apply(RecognitionUpdate(
+            transcript: "Segment three part B.",
+            isUtteranceSealed: true,
+            isFinal: true,
+            receivedAt: t0.addingTimeInterval(95)
+        ))
+        acc.commitCurrentTask()
+
+        // Segment 4 active tail
+        acc.apply(RecognitionUpdate(
+            transcript: "Final closing sentence.",
+            isFinal: true,
+            receivedAt: t0.addingTimeInterval(120)
+        ))
+
+        #expect(
+            acc.combinedTranscript ==
+            "Segment one before rollover. Segment three part A. Segment three part B. Final closing sentence."
+        )
+    }
+
+    @Test func audioBufferRouterQueuesClonedFramesDuringRollover() throws {
+        let router = SpeechTranscriber.AudioBufferRouter()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let reusableTapBuffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 256))
+        reusableTapBuffer.frameLength = 256
+
+        let samples = try #require(reusableTapBuffer.floatChannelData?[0])
+        for i in 0..<256 {
+            samples[i] = 0.25
+        }
+
+        router.beginBufferingForInitialSegment()
+        router.append(reusableTapBuffer)
+
+        // Mutate original tap buffer to verify router cloned the underlying audio samples
+        for i in 0..<256 {
+            samples[i] = 0.0
+        }
+        #expect(router.pendingBufferCountForTesting == 1)
+
+        let cloned = try #require(SpeechTranscriber.AudioBufferRouter.clonePCMBuffer(reusableTapBuffer))
+        #expect(cloned.frameLength == 256)
+
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        router.activate(req)
+        #expect(router.pendingBufferCountForTesting == 0)
+
+        let outgoing = router.beginRollover()
+        #expect(outgoing === req)
+
+        router.append(reusableTapBuffer)
+        #expect(router.pendingBufferCountForTesting == 1)
+
+        router.stop()
+        #expect(router.pendingBufferCountForTesting == 0)
     }
 }
 

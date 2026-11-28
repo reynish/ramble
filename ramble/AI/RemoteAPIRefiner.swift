@@ -177,7 +177,7 @@ nonisolated public struct RemoteAPIRefiner: Sendable {
         let endpoint = baseURL.appendingPathComponent("messages")
         let payload = AnthropicMessagesRequest(
             model: model,
-            max_tokens: 2048,
+            max_tokens: 8192,
             temperature: backend.temperature,
             system: systemPrompt,
             messages: [
