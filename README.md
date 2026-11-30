@@ -1,19 +1,13 @@
-# Ramble (macOS Dictation App)
+# Ramble
 
-## Overview
-Ramble is a macOS dictation utility that captures spoken input via a global hotkey, refines the transcript using configurable AI models, and inserts the formatted text directly into the active application.
+macOS dictation utility that captures speech via an explicit hotkey, cleans up quick replies or consolidates long rambles into structured text using your choice of AI model, and pastes directly into the active app.
 
-## Core Requirements
-- **Explicit Hotkey Trigger**: Push-to-talk or key-triggered recording so the app only listens when explicitly activated by the user (never always-on).
-- **Speech-to-Text & Cleanup**: Transcribes spoken audio to text, then processes it to clean up phrasing, remove filler, and add proper punctuation before inserting at the cursor in the active app.
-- **Flexible AI Backends**:
-    - Use existing local AI subscriptions/tools on the machine (e.g., Claude, OpenAI).
-    - Connect to local model servers via custom URL (e.g., Ollama, LiteLLM).
-    - Support user-supplied API keys for cloud providers (e.g., OpenAI, OpenRouter, Kimi/Moonshot, and similar services).
-- **Application-Aware Context**:
-    - Detect the active target application (e.g., chat apps like Slack/Teams, coding editors, web browsers) and apply app-specific writing preferences.
-    - Use macOS Accessibility APIs to read surrounding context (such as an active chat thread) to help structure and format the dictated text appropriately.
-- **Local History & Storage**: Store dictation history locally using an AI-native SQLite implementation, viewable within an application window.
+## Features
+- **Explicit Hotkey Trigger**: Push-to-talk or toggle recording—only listens while triggered (never always-on), with seamless segment rollover for multi-minute sessions.
+- **Cleanup & Ramble Consolidation**: Strips fillers and resolves self-corrections on short dictations, and organizes long stream-of-consciousness rambles into structured sections—folding in late additions and completing cut-off endings without AI chatter.
+- **App-Aware Context & Formatting**: Reads active window and thread context via macOS Accessibility for proper nouns and tone, matching output format to the target app (Markdown, Slack `mrkdwn`, plain-text Mail, or literal Terminal/code).
+- **Flexible AI Backends**: Use local CLI subscriptions (Claude, OpenAI), local servers (Ollama, LiteLLM), or cloud APIs (OpenAI, Anthropic, OpenRouter, Kimi/Moonshot).
+- **History, Vector Search & Tuning**: Local libSQL vector store (`F32_BLOB(512)`) with semantic search, custom rubrics, few-shot feedback memory, and a built-in **Sample Cleanup & Ramble Simulator**.
 
 ## Download & Install
 

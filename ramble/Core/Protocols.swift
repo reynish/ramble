@@ -49,6 +49,17 @@ public protocol TranscriptRefining: Sendable {
         profile: AppWritingProfile?,
         rubrics: [EvaluationRubric],
         feedbackExamples: [FeedbackExample],
+        additionalVocabulary: [String],
+        backend: AIBackendConfig,
+        useFallbackCleanupOnFailure: Bool
+    ) async throws -> String
+
+    func refine(
+        rawTranscript: String,
+        context: CapturedAppContext,
+        profile: AppWritingProfile?,
+        rubrics: [EvaluationRubric],
+        feedbackExamples: [FeedbackExample],
         backend: AIBackendConfig,
         useFallbackCleanupOnFailure: Bool
     ) async throws -> String
@@ -57,6 +68,27 @@ public protocol TranscriptRefining: Sendable {
 }
 
 public extension TranscriptRefining {
+    func refine(
+        rawTranscript: String,
+        context: CapturedAppContext,
+        profile: AppWritingProfile?,
+        rubrics: [EvaluationRubric],
+        feedbackExamples: [FeedbackExample],
+        additionalVocabulary: [String],
+        backend: AIBackendConfig,
+        useFallbackCleanupOnFailure: Bool
+    ) async throws -> String {
+        try await refine(
+            rawTranscript: rawTranscript,
+            context: context,
+            profile: profile,
+            rubrics: rubrics,
+            feedbackExamples: feedbackExamples,
+            backend: backend,
+            useFallbackCleanupOnFailure: useFallbackCleanupOnFailure
+        )
+    }
+
     func refine(
         rawTranscript: String,
         context: CapturedAppContext,
@@ -70,6 +102,7 @@ public extension TranscriptRefining {
             profile: profile,
             rubrics: [],
             feedbackExamples: [],
+            additionalVocabulary: [],
             backend: backend,
             useFallbackCleanupOnFailure: useFallbackCleanupOnFailure
         )

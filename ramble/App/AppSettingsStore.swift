@@ -12,6 +12,7 @@ public final class AppSettingsStore {
         static let selectedBackendID = "ramble.selectedBackendID"
         static let writingProfiles = "ramble.writingProfiles"
         static let evaluationRubrics = "ramble.evaluationRubrics"
+        static let migratedDefaultRubricIDs = "ramble.migratedDefaultRubricIDs"
         static let fallbackCleanup = "ramble.fallbackCleanup"
         static let autoInsertText = "ramble.autoInsertText"
         static let tursoSync = "ramble.tursoSync"
@@ -87,11 +88,30 @@ public final class AppSettingsStore {
             self.selectedBackendID = Self.pickInitialBackendID(from: loadedBackends)
         }
 
-        self.writingProfiles = Self.loadCodable([AppWritingProfile].self, from: defaults, key: Keys.writingProfiles)
-            ?? AppWritingProfile.defaults
+        if let persistedProfiles = Self.loadCodable([AppWritingProfile].self, from: defaults, key: Keys.writingProfiles) {
+            let (migratedProfiles, profilesChanged) = Self.migratePersistedProfiles(persistedProfiles)
+            self.writingProfiles = migratedProfiles
+            if profilesChanged {
+                Self.encodeAndSave(migratedProfiles, to: defaults, key: Keys.writingProfiles)
+            }
+        } else {
+            self.writingProfiles = AppWritingProfile.defaults
+        }
 
-        self.evaluationRubrics = Self.loadCodable([EvaluationRubric].self, from: defaults, key: Keys.evaluationRubrics)
-            ?? EvaluationRubric.defaults
+        if let persistedRubrics = Self.loadCodable([EvaluationRubric].self, from: defaults, key: Keys.evaluationRubrics) {
+            let previouslyMigrated = Set(defaults.stringArray(forKey: Keys.migratedDefaultRubricIDs) ?? Self.legacyV1DefaultRubricIDs)
+            let (migratedRubrics, rubricsChanged) = Self.migratePersistedRubrics(
+                persistedRubrics,
+                previouslyMigratedIDs: previouslyMigrated
+            )
+            self.evaluationRubrics = migratedRubrics
+            if rubricsChanged {
+                Self.encodeAndSave(migratedRubrics, to: defaults, key: Keys.evaluationRubrics)
+            }
+        } else {
+            self.evaluationRubrics = EvaluationRubric.defaults
+        }
+        defaults.set(EvaluationRubric.defaults.map(\.id.uuidString), forKey: Keys.migratedDefaultRubricIDs)
 
         if defaults.object(forKey: Keys.fallbackCleanup) != nil {
             self.useFallbackCleanupOnFailure = defaults.bool(forKey: Keys.fallbackCleanup)
@@ -129,9 +149,23 @@ public final class AppSettingsStore {
         })
     }
 
-    public func activeRubrics(for context: CapturedAppContext) -> [EvaluationRubric] {
-        evaluationRubrics.filter { rubric in
+    public func activeRubrics(for context: CapturedAppContext, rawTranscript: String? = nil) -> [EvaluationRubric] {
+        let effectiveCategory = profile(for: context)?.category ?? context.category
+        let isRambleCandidate: Bool
+        if let rawTranscript {
+            isRambleCandidate = PromptBuilder.isStructuredRambleCandidate(
+                rawTranscript: rawTranscript,
+                category: effectiveCategory
+            )
+        } else {
+            isRambleCandidate = effectiveCategory != .terminal && effectiveCategory != .codeEditor
+        }
+
+        return evaluationRubrics.filter { rubric in
             guard rubric.isEnabled else { return false }
+            if rubric.appliesOnlyToLongRambles && !isRambleCandidate {
+                return false
+            }
             if let rubricBundle = rubric.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rubricBundle.isEmpty {
                 guard let contextBundle = context.bundleIdentifier else { return false }
@@ -209,14 +243,68 @@ public final class AppSettingsStore {
 
     public func resetDefaultRubrics() {
         evaluationRubrics = EvaluationRubric.defaults
+        defaults.set(EvaluationRubric.defaults.map(\.id.uuidString), forKey: Keys.migratedDefaultRubricIDs)
     }
 
     // MARK: - Helpers
 
-    private func saveCodable<T: Encodable>(_ value: T, key: String) {
+    private static let legacyV1DefaultRubricIDs: [String] = [
+        "20000000-0000-0000-0000-000000000001",
+        "20000000-0000-0000-0000-000000000002",
+        "20000000-0000-0000-0000-000000000003",
+        "20000000-0000-0000-0000-000000000004",
+        "20000000-0000-0000-0000-000000000005",
+    ]
+
+    private static func migratePersistedProfiles(
+        _ profiles: [AppWritingProfile]
+    ) -> (profiles: [AppWritingProfile], changed: Bool) {
+        var updated = profiles
+        var changed = false
+        for idx in updated.indices {
+            let bundle = updated[idx].bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard bundle.isEmpty else { continue }
+            let trimmedStyle = updated[idx].styleInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+            if updated[idx].category.legacyDefaultStyleInstructions.contains(trimmedStyle) {
+                updated[idx].styleInstruction = updated[idx].category.defaultStyleInstruction
+                changed = true
+            }
+        }
+        return (updated, changed)
+    }
+
+    private static func migratePersistedRubrics(
+        _ rubrics: [EvaluationRubric],
+        previouslyMigratedIDs: Set<String>
+    ) -> (rubrics: [EvaluationRubric], changed: Bool) {
+        var updated = rubrics
+        var changed = false
+        let existingIDs = Set(updated.map(\.id))
+
+        // Upgrade ramble-scoping flag on built-in rubric 0006 if saved before appliesOnlyToLongRambles existed.
+        if let consolidateID = UUID(uuidString: "20000000-0000-0000-0000-000000000006"),
+           let idx = updated.firstIndex(where: { $0.id == consolidateID }),
+           !updated[idx].appliesOnlyToLongRambles {
+            updated[idx].appliesOnlyToLongRambles = true
+            changed = true
+        }
+
+        for builtIn in EvaluationRubric.defaults where !existingIDs.contains(builtIn.id) {
+            guard !previouslyMigratedIDs.contains(builtIn.id.uuidString) else { continue }
+            updated.append(builtIn)
+            changed = true
+        }
+        return (updated, changed)
+    }
+
+    private static func encodeAndSave<T: Encodable>(_ value: T, to defaults: UserDefaults, key: String) {
         if let data = try? JSONEncoder().encode(value) {
             defaults.set(data, forKey: key)
         }
+    }
+
+    private func saveCodable<T: Encodable>(_ value: T, key: String) {
+        Self.encodeAndSave(value, to: defaults, key: key)
     }
 
     private static func loadCodable<T: Decodable>(_ type: T.Type, from defaults: UserDefaults, key: String) -> T? {

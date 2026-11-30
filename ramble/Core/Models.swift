@@ -42,19 +42,53 @@ nonisolated public enum AppCategory: String, Codable, CaseIterable, Identifiable
     public var defaultStyleInstruction: String {
         switch self {
         case .chat:
-            return "Keep tone natural, conversational, and concise suitable for Slack/Teams/Messages. Avoid stiff corporate salutations unless dictated. Use short paragraphs."
+            return "Keep tone natural, conversational, and concise suitable for chat apps. Avoid stiff corporate salutations unless dictated. Use short paragraphs for brief replies; when consolidating a multi-theme ramble, organize distinct takeaways under concise section headings or bullets matching the target chat app's formatting."
         case .codeEditor:
             return "Preserve technical terms, identifiers, camelCase/snake_case symbol names, CLI flags, and code comments accurately. Prefer concise technical phrasing."
         case .browser:
             return "Use clear, well-punctuated prose appropriate for web forms, search inputs, comments, or web apps."
         case .email:
-            return "Format as polished email prose with clear paragraph breaks, proper greeting, and sign-off when appropriate."
+            return "Format as polished email prose with clear paragraph breaks, proper greeting, and sign-off when appropriate. When consolidating a multi-theme ramble, group distinct topics under clear plain-text section subheadings or bullet points."
         case .document:
-            return "Use structured, articulate prose with clean punctuation, headings or bullet lists when clearly enumerated by the speaker."
+            return "Use structured, articulate prose with clean punctuation, headings or bullet lists when clearly enumerated by the speaker or when consolidating a multi-theme ramble."
         case .terminal:
             return "Keep output compact and literal. Preserve command names, flags, paths, and technical terms without adding trailing periods to shell commands."
         case .general:
-            return "Clean up filler words, false starts, and repetitions while preserving the speaker's natural voice and exact meaning."
+            return "Clean up filler words, false starts, and repetitions while preserving the speaker's natural voice and exact meaning. Consolidate multi-theme rambles into structured sections with Markdown headings."
+        }
+    }
+
+    /// Previous built-in default style instructions used to upgrade unmodified persisted profiles cleanly.
+    public var legacyDefaultStyleInstructions: Set<String> {
+        switch self {
+        case .chat:
+            return [
+                "Keep tone natural, conversational, and concise suitable for Slack/Teams/Messages. Avoid stiff corporate salutations unless dictated. Use short paragraphs.",
+                "Keep tone natural, conversational, and concise suitable for Slack/Teams/Messages. Avoid stiff corporate salutations unless dictated. Use short paragraphs for brief replies; when consolidating a long multi-point ramble or debrief, organize distinct takeaways under concise **Bold Markdown** headings or bullets."
+            ]
+        case .codeEditor:
+            return []
+        case .browser:
+            return [
+                "Use clear, well-punctuated prose appropriate for web forms, search inputs, comments, or web apps. Consolidate multi-point rambles into structured Markdown sections when appropriate."
+            ]
+        case .email:
+            return [
+                "Format as polished email prose with clear paragraph breaks, proper greeting, and sign-off when appropriate.",
+                "Format as polished email prose with clear paragraph breaks, proper greeting, and sign-off when appropriate. When consolidating a long multi-point ramble, organize distinct themes under concise **Bold Markdown** subheadings or bullets."
+            ]
+        case .document:
+            return [
+                "Use structured, articulate prose with clean punctuation, headings or bullet lists when clearly enumerated by the speaker.",
+                "Use structured, articulate prose with clean punctuation, **Bold Markdown** section headings, or bullet lists—especially when consolidating multi-point rambles or notes."
+            ]
+        case .terminal:
+            return []
+        case .general:
+            return [
+                "Clean up filler words, false starts, and repetitions while preserving the speaker's natural voice and exact meaning.",
+                "Clean up filler words, false starts, and repetitions while preserving the speaker's natural voice and meaning. Consolidate long multi-point rambles into structured paragraphs with **Bold Markdown** headings."
+            ]
         }
     }
 }
@@ -178,6 +212,8 @@ nonisolated public struct EvaluationRubric: Codable, Equatable, Identifiable, Se
     /// Relative importance from 1 (minor) to 5 (critical).
     public var weight: Int
     public var isEnabled: Bool
+    /// When `true`, only injected on structured multi-point ramble candidates (excluded from short dictations, Terminal, and Code Editor).
+    public var appliesOnlyToLongRambles: Bool
 
     public init(
         id: UUID = UUID(),
@@ -186,7 +222,8 @@ nonisolated public struct EvaluationRubric: Codable, Equatable, Identifiable, Se
         targetCategory: AppCategory? = nil,
         bundleIdentifier: String? = nil,
         weight: Int = 4,
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        appliesOnlyToLongRambles: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -195,6 +232,24 @@ nonisolated public struct EvaluationRubric: Codable, Equatable, Identifiable, Se
         self.bundleIdentifier = bundleIdentifier
         self.weight = min(5, max(1, weight))
         self.isEnabled = isEnabled
+        self.appliesOnlyToLongRambles = appliesOnlyToLongRambles
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, criteria, targetCategory, bundleIdentifier, weight, isEnabled, appliesOnlyToLongRambles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.criteria = try container.decode(String.self, forKey: .criteria)
+        self.targetCategory = try container.decodeIfPresent(AppCategory.self, forKey: .targetCategory)
+        self.bundleIdentifier = try container.decodeIfPresent(String.self, forKey: .bundleIdentifier)
+        let rawWeight = try container.decode(Int.self, forKey: .weight)
+        self.weight = min(5, max(1, rawWeight))
+        self.isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
+        self.appliesOnlyToLongRambles = try container.decodeIfPresent(Bool.self, forKey: .appliesOnlyToLongRambles) ?? false
     }
 
     public var scopeLabel: String {
@@ -236,7 +291,7 @@ nonisolated public struct EvaluationRubric: Codable, Equatable, Identifiable, Se
             EvaluationRubric(
                 id: UUID(uuidString: "20000000-0000-0000-0000-000000000004")!,
                 name: "Filler & Disfluency Cleanup",
-                criteria: "Remove spoken fillers (um, uh, like, you know), stutters, and false starts cleanly without over-rewriting the speaker's phrasing.",
+                criteria: "Remove spoken fillers (um, uh, like, you know), stutters, and false starts cleanly while keeping the speaker's authentic voice and concrete details.",
                 targetCategory: nil,
                 weight: 3,
                 isEnabled: true
@@ -248,6 +303,15 @@ nonisolated public struct EvaluationRubric: Codable, Equatable, Identifiable, Se
                 targetCategory: .chat,
                 weight: 4,
                 isEnabled: true
+            ),
+            EvaluationRubric(
+                id: UUID(uuidString: "20000000-0000-0000-0000-000000000006")!,
+                name: "Ramble Consolidation & Markdown Structure",
+                criteria: "Consolidate multi-theme rambles into coherent sections using the target app's heading format, fold in late additions, strip self-referential shaping requests, and cleanly finish cut-off trailing clauses without editor commentary.",
+                targetCategory: nil,
+                weight: 4,
+                isEnabled: true,
+                appliesOnlyToLongRambles: true
             ),
         ]
     }
@@ -706,6 +770,7 @@ nonisolated public struct DictationEntry: Codable, Equatable, Identifiable, Send
     public var appliedProfileName: String?
     public var appliedStyleInstruction: String?
     public var appliedRubricNames: [String]
+    public var appliedVocabulary: [String]
     public var appliedFeedbackCount: Int
     public var backendName: String
     public var modelName: String
@@ -737,6 +802,7 @@ nonisolated public struct DictationEntry: Codable, Equatable, Identifiable, Send
         appliedProfileName: String? = nil,
         appliedStyleInstruction: String? = nil,
         appliedRubricNames: [String] = [],
+        appliedVocabulary: [String] = [],
         appliedFeedbackCount: Int = 0,
         backendName: String,
         modelName: String,
@@ -765,6 +831,7 @@ nonisolated public struct DictationEntry: Codable, Equatable, Identifiable, Send
         self.appliedProfileName = appliedProfileName
         self.appliedStyleInstruction = appliedStyleInstruction
         self.appliedRubricNames = appliedRubricNames
+        self.appliedVocabulary = appliedVocabulary
         self.appliedFeedbackCount = appliedFeedbackCount
         self.backendName = backendName
         self.modelName = modelName

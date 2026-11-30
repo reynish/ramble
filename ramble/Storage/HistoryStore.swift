@@ -18,7 +18,8 @@ public final class HistoryStore: HistoryStoring {
     duration_seconds, word_count, document_url, focused_element_role,
     focused_element_label, inferred_task, selected_text, focused_field_context,
     conversation_context, accessibility_node_count, applied_profile_name,
-    applied_style_instruction, applied_rubrics_json, applied_feedback_count
+    applied_style_instruction, applied_rubrics_json, applied_feedback_count,
+    applied_vocabulary_json
     """
 
     private static let qualifiedEntrySelectColumns = """
@@ -27,7 +28,8 @@ public final class HistoryStore: HistoryStoring {
     d.duration_seconds, d.word_count, d.document_url, d.focused_element_role,
     d.focused_element_label, d.inferred_task, d.selected_text, d.focused_field_context,
     d.conversation_context, d.accessibility_node_count, d.applied_profile_name,
-    d.applied_style_instruction, d.applied_rubrics_json, d.applied_feedback_count
+    d.applied_style_instruction, d.applied_rubrics_json, d.applied_feedback_count,
+    d.applied_vocabulary_json
     """
 
     nonisolated public static func defaultDatabasePath() -> String {
@@ -117,6 +119,7 @@ public final class HistoryStore: HistoryStoring {
             applied_style_instruction TEXT,
             applied_rubrics_json TEXT NOT NULL DEFAULT '[]',
             applied_feedback_count INTEGER NOT NULL DEFAULT 0,
+            applied_vocabulary_json TEXT NOT NULL DEFAULT '[]',
             embedding F32_BLOB(512)
         );
         CREATE INDEX IF NOT EXISTS idx_dictation_created_at ON dictation_entries(created_at DESC);
@@ -163,6 +166,7 @@ public final class HistoryStore: HistoryStoring {
             ("applied_style_instruction", "TEXT"),
             ("applied_rubrics_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("applied_feedback_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("applied_vocabulary_json", "TEXT NOT NULL DEFAULT '[]'"),
         ]
 
         for column in requiredMigrations where !existingColumns.contains(column.name) {
@@ -202,6 +206,7 @@ public final class HistoryStore: HistoryStoring {
             let vector = embeddingService.embed(text: embeddingInput)
             let vectorText = EmbeddingService.vectorLiteral(vector)
             let rubricsJSON = encodeJSONString(entry.appliedRubricNames) ?? "[]"
+            let vocabularyJSON = encodeJSONString(entry.appliedVocabulary) ?? "[]"
 
             let sql = """
             INSERT INTO dictation_entries (
@@ -211,9 +216,9 @@ public final class HistoryStore: HistoryStoring {
                 document_url, focused_element_role, focused_element_label, inferred_task,
                 selected_text, focused_field_context, conversation_context,
                 accessibility_node_count, applied_profile_name, applied_style_instruction,
-                applied_rubrics_json, applied_feedback_count, embedding
+                applied_rubrics_json, applied_feedback_count, applied_vocabulary_json, embedding
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, vector32(?))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, vector32(?))
             ON CONFLICT(id) DO UPDATE SET
                 created_at = excluded.created_at,
                 raw_transcript = excluded.raw_transcript,
@@ -239,6 +244,7 @@ public final class HistoryStore: HistoryStoring {
                 applied_style_instruction = excluded.applied_style_instruction,
                 applied_rubrics_json = excluded.applied_rubrics_json,
                 applied_feedback_count = excluded.applied_feedback_count,
+                applied_vocabulary_json = excluded.applied_vocabulary_json,
                 embedding = excluded.embedding
             """
 
@@ -268,6 +274,7 @@ public final class HistoryStore: HistoryStoring {
                 nullableText(entry.appliedStyleInstruction),
                 rubricsJSON,
                 entry.appliedFeedbackCount,
+                vocabularyJSON,
                 vectorText,
             ]
 
@@ -731,12 +738,14 @@ public final class HistoryStore: HistoryStoring {
             let appliedStyleInstruction = try extractString(row, at: 22)
             let appliedRubricsJSON = try extractString(row, at: 23) ?? "[]"
             let appliedFeedbackCount = try extractInt(row, at: 24)
+            let appliedVocabularyJSON = try extractString(row, at: 25) ?? "[]"
 
             let appliedRubricNames = decodeJSON([String].self, from: appliedRubricsJSON) ?? []
+            let appliedVocabulary = decodeJSON([String].self, from: appliedVocabularyJSON) ?? []
 
             let similarityScore: Double?
             if includesSimilarity {
-                let distance = try extractDouble(row, at: 25)
+                let distance = try extractDouble(row, at: 26)
                 if distance.isFinite {
                     similarityScore = max(0.0, min(1.0, 1.0 - distance))
                 } else {
@@ -768,6 +777,7 @@ public final class HistoryStore: HistoryStoring {
                     appliedProfileName: appliedProfileName,
                     appliedStyleInstruction: appliedStyleInstruction,
                     appliedRubricNames: appliedRubricNames,
+                    appliedVocabulary: appliedVocabulary,
                     appliedFeedbackCount: appliedFeedbackCount,
                     backendName: backendName,
                     modelName: modelName,

@@ -260,64 +260,14 @@ public struct MainDashboardView: View {
     }
 }
 
-private struct SampleCleanupSimulatorSheet: View {
+internal struct SampleCleanupSimulatorSheet: View {
     @Bindable var coordinator: DictationCoordinator
     @Environment(\.dismiss) private var dismiss
 
-    private struct SampleScenario {
-        let title: String
-        let appName: String
-        let bundleID: String
-        let windowTitle: String
-        let fieldLabel: String
-        let conversation: String
-        let category: AppCategory
-        let text: String
-    }
+    private static let samples: [SampleCleanupScenario] = SampleCleanupScenario.presets
 
-    private static let samples: [SampleScenario] = [
-        SampleScenario(
-            title: "Slack Thread",
-            appName: "Slack",
-            bundleID: "com.tinyspeck.slackmacgap",
-            windowTitle: "#eng-release — Thread",
-            fieldLabel: "Reply in thread (#eng-release)",
-            conversation: """
-            Alice Chen: Are we still shipping v2.4 today or waiting on auth tests?
-            Marcus Rivera: Auth migration PR #418 merged, just running integration checks now.
-            """,
-            category: .chat,
-            text: "um hey Alice and Marcus so basically I think we should uh push the release to Thursday morning because PR 418 still needs like two more staging tests"
-        ),
-        SampleScenario(
-            title: "Code Review",
-            appName: "Xcode",
-            bundleID: "com.apple.dt.Xcode",
-            windowTitle: "DictationCoordinator.swift — ramble",
-            fieldLabel: "Review comment",
-            conversation: """
-            File: ramble/App/DictationCoordinator.swift
-            func triggerStopAndProcess() { ... }
-            """,
-            category: .codeEditor,
-            text: "uh yeah let's rename fetch user data to fetchUserProfile in dictation coordinator and make sure we handle empty transcript error without crashing"
-        ),
-        SampleScenario(
-            title: "Email Reply",
-            appName: "Mail",
-            bundleID: "com.apple.mail",
-            windowTitle: "Re: Q3 Metrics Deck Review",
-            fieldLabel: "Message Body",
-            conversation: """
-            From: Sarah Jenkins <sarah@acme.io>
-            Subject: Q3 Metrics Deck Review
-            Let me know once you've reviewed slides 4–9 so we can lock Tuesday's sync.
-            """,
-            category: .email,
-            text: "hi Sarah thanks for sending over the Q3 metrics um I reviewed the deck and I think we are ready to schedule the sync for Tuesday at 2 PM let me know if that works best"
-        ),
-    ]
-
+    @State private var selectedPresetTitle: String = samples[0].title
+    @State private var selectedPresetSubtitle: String = samples[0].subtitle
     @State private var rawInput: String = samples[0].text
     @State private var selectedCategory: AppCategory = samples[0].category
     @State private var simulatedAppName: String = samples[0].appName
@@ -325,18 +275,28 @@ private struct SampleCleanupSimulatorSheet: View {
     @State private var simulatedWindowTitle: String = samples[0].windowTitle
     @State private var simulatedFieldLabel: String = samples[0].fieldLabel
     @State private var simulatedConversation: String = samples[0].conversation
+    @State private var simulatedVocabularyText: String = samples[0].customVocabulary.joined(separator: ", ")
+    @State private var renderFormattedMarkdown: Bool = true
     @State private var isRunning: Bool = false
     @State private var lastResult: String = ""
     @State private var lastError: String?
     @State private var copied: Bool = false
 
+    private var substantiveWords: Int {
+        PromptBuilder.substantiveWordCount(in: rawInput)
+    }
+
+    private var isRambleConsolidationActive: Bool {
+        PromptBuilder.isStructuredRambleCandidate(rawTranscript: rawInput, category: selectedCategory)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Sample Cleanup & Context Simulator")
+                    Text("Sample Cleanup & Ramble Simulator")
                         .font(.title3.weight(.semibold))
-                    Text("Simulate dictation with Accessibility thread context, active rubrics, and learned feedback.")
+                    Text("Try consolidating long rambles into structured Markdown or cleaning quick replies with Accessibility context.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -346,22 +306,31 @@ private struct SampleCleanupSimulatorSheet: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Text("Presets:")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                ForEach(Self.samples, id: \.title) { sample in
-                    Button(sample.title) {
-                        rawInput = sample.text
-                        selectedCategory = sample.category
-                        simulatedAppName = sample.appName
-                        simulatedBundleID = sample.bundleID
-                        simulatedWindowTitle = sample.windowTitle
-                        simulatedFieldLabel = sample.fieldLabel
-                        simulatedConversation = sample.conversation
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Presets:")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(Self.samples) { sample in
+                        if selectedPresetTitle == sample.title {
+                            Button(sample.title) {
+                                applySample(sample)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        } else {
+                            Button(sample.title) {
+                                applySample(sample)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                }
+                if !selectedPresetSubtitle.isEmpty {
+                    Text(selectedPresetSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -388,9 +357,17 @@ private struct SampleCleanupSimulatorSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("Simulated Pulled Accessibility Thread / UI Context")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Simulated Pulled Accessibility Thread / UI Context")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !simulatedWindowTitle.isEmpty {
+                        Text("\(simulatedAppName) · \(simulatedWindowTitle)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
                 TextEditor(text: $simulatedConversation)
                     .font(.caption.monospaced())
                     .frame(height: 64)
@@ -402,13 +379,32 @@ private struct SampleCleanupSimulatorSheet: View {
                     )
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Raw Speech Transcript")
+            HStack(spacing: 8) {
+                Text("Custom Vocabulary:")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                TextField("Optional comma-separated proper nouns or terms", text: $simulatedVocabularyText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Raw Speech Transcript")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(
+                        isRambleConsolidationActive
+                            ? "\(substantiveWords) substantive words · Ramble consolidation active"
+                            : "\(substantiveWords) substantive words"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(isRambleConsolidationActive ? .blue : .secondary)
+                }
                 TextEditor(text: $rawInput)
                     .font(.body)
-                    .frame(height: 80)
+                    .frame(height: 135)
                     .padding(6)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(
@@ -450,6 +446,15 @@ private struct SampleCleanupSimulatorSheet: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
+                        Picker("Display", selection: $renderFormattedMarkdown) {
+                            Text("Rendered").tag(true)
+                            Text("Markdown").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 148)
+
                         Button {
                             coordinator.copyToClipboard(lastResult)
                             copied = true
@@ -461,12 +466,19 @@ private struct SampleCleanupSimulatorSheet: View {
                     }
 
                     ScrollView {
-                        Text(lastResult)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
+                        Group {
+                            if renderFormattedMarkdown {
+                                FormattedMarkdownView(markdown: lastResult)
+                            } else {
+                                Text(lastResult)
+                                    .font(.body.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(10)
                     }
-                    .frame(height: 95)
+                    .frame(height: 185)
                     .background(.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
@@ -476,7 +488,21 @@ private struct SampleCleanupSimulatorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 600)
+        .frame(width: 680)
+    }
+
+    private func applySample(_ sample: SampleCleanupScenario) {
+        selectedPresetTitle = sample.title
+        selectedPresetSubtitle = sample.subtitle
+        rawInput = sample.text
+        selectedCategory = sample.category
+        simulatedAppName = sample.appName
+        simulatedBundleID = sample.bundleID
+        simulatedWindowTitle = sample.windowTitle
+        simulatedFieldLabel = sample.fieldLabel
+        simulatedConversation = sample.conversation
+        simulatedVocabularyText = sample.customVocabulary.joined(separator: ", ")
+        lastError = nil
     }
 
     private func runSample() {
@@ -510,8 +536,17 @@ private struct SampleCleanupSimulatorSheet: View {
             category: selectedCategory
         )
 
+        let vocabulary = simulatedVocabularyText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
         Task {
-            await coordinator.runSimulatedDictation(rawText: rawInput, context: simulatedContext)
+            await coordinator.runSimulatedDictation(
+                rawText: rawInput,
+                context: simulatedContext,
+                additionalVocabulary: vocabulary
+            )
             isRunning = false
             switch coordinator.pipelineState {
             case .completed(let refined):

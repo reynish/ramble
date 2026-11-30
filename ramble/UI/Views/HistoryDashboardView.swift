@@ -14,6 +14,8 @@ public struct HistoryDashboardView: View {
     @State private var rerunPreviewText: String?
     @State private var rerunPreviewEntryID: UUID?
     @State private var rerunErrorMessage: String?
+    @State private var rawMarkdownEntryIDs: Set<UUID> = []
+    @State private var showRawRerunMarkdown: Bool = false
 
     private enum CopiedKind: Equatable {
         case refined
@@ -451,12 +453,23 @@ public struct HistoryDashboardView: View {
     }
 
     private func rerunComparisonCard(for entry: DictationEntry, previewText: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let previewHasMarkdown = FormattedMarkdownView.containsMarkdownSyntax(previewText)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("Updated Output with Current Rubrics & Feedback", systemImage: "wand.and.stars")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.green)
                 Spacer()
+                if previewHasMarkdown {
+                    Picker("Format", selection: $showRawRerunMarkdown) {
+                        Text("Rendered").tag(false)
+                        Text("Markdown").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .frame(width: 132)
+                }
                 Button {
                     coordinator.copyToClipboard(previewText)
                     markCopied(.rerun)
@@ -488,12 +501,23 @@ public struct HistoryDashboardView: View {
                 .foregroundStyle(.secondary)
             }
 
-            Text(previewText)
-                .font(.body)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            Group {
+                if !previewHasMarkdown {
+                    Text(previewText)
+                        .font(.body)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if showRawRerunMarkdown {
+                    Text(previewText)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    FormattedMarkdownView(markdown: previewText)
+                }
+            }
+            .padding(10)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         }
         .padding(14)
         .background(.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
@@ -504,7 +528,18 @@ public struct HistoryDashboardView: View {
     }
 
     private func refinedOutputCard(for entry: DictationEntry) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hasMarkdownFormatting = FormattedMarkdownView.containsMarkdownSyntax(entry.refinedText)
+        let isShowingRaw = Binding<Bool>(
+            get: { rawMarkdownEntryIDs.contains(entry.id) },
+            set: { newValue in
+                if newValue {
+                    rawMarkdownEntryIDs.insert(entry.id)
+                } else {
+                    rawMarkdownEntryIDs.remove(entry.id)
+                }
+            }
+        )
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("Refined Output", systemImage: "sparkles")
                     .font(.subheadline.weight(.semibold))
@@ -520,21 +555,42 @@ public struct HistoryDashboardView: View {
                     .background(.orange.opacity(0.14), in: Capsule())
                     .foregroundStyle(.orange)
                 }
+                if hasMarkdownFormatting {
+                    Picker("Format", selection: isShowingRaw) {
+                        Text("Rendered").tag(false)
+                        Text("Markdown").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .frame(width: 132)
+                }
                 Text("\(entry.wordCount) words")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Text(entry.refinedText)
-                .font(.body)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(.quaternary, lineWidth: 1)
-                )
+            Group {
+                if !hasMarkdownFormatting {
+                    Text(entry.refinedText)
+                        .font(.body)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if isShowingRaw.wrappedValue {
+                    Text(entry.refinedText)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    FormattedMarkdownView(markdown: entry.refinedText)
+                }
+            }
+            .padding(12)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(.quaternary, lineWidth: 1)
+            )
         }
         .padding(14)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
@@ -718,13 +774,14 @@ public struct HistoryDashboardView: View {
             DisclosureGroup("Inspect Reconstructed AI Prompt Context", isExpanded: $isPromptPreviewExpanded) {
                 let context = entry.reconstructedContext()
                 let profile = coordinator.settings.profile(for: context)
-                let rubrics = coordinator.settings.activeRubrics(for: context)
+                let rubrics = coordinator.settings.activeRubrics(for: context, rawTranscript: entry.rawTranscript)
                 let prompts = PromptBuilder.buildPrompts(
                     rawTranscript: entry.rawTranscript,
                     context: context,
                     profile: profile,
                     rubrics: rubrics,
-                    feedbackExamples: []
+                    feedbackExamples: [],
+                    additionalVocabulary: entry.appliedVocabulary
                 )
                 VStack(alignment: .leading, spacing: 8) {
                     Text("System Instructions & Rubrics")

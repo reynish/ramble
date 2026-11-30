@@ -60,15 +60,35 @@ nonisolated public final class EmbeddingService: EmbeddingGenerating, Sendable {
     /// Generates an L2-normalized `dimension`-length embedding vector for `text`.
     /// Falls back cleanly from Apple's sentence embedding to word mean-pooling and
     /// finally deterministic signed feature hashing when NLP assets are unavailable.
+    private static let singlePassMaxCharacters = 450
+
     public func embed(text: String) -> [Float] {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else {
             return unitFallbackVector()
         }
 
-        if let sentenceVector = cache.sentenceVector(for: normalized),
+        // Apple's NLEmbedding.sentenceEmbedding truncates multi-paragraph inputs silently to the opening clause;
+        // embed short entries/queries in a single pass and mean-pool ~400-char sentence spans on long rambles.
+        if normalized.count <= Self.singlePassMaxCharacters,
+           let sentenceVector = cache.sentenceVector(for: normalized),
            let fitted = fitAndNormalize(sentenceVector) {
             return fitted
+        }
+
+        let sentences = extractSentences(normalized, limit: 40)
+        if !sentences.isEmpty {
+            var sentenceVectors: [[Double]] = []
+            sentenceVectors.reserveCapacity(sentences.count)
+            for sentence in sentences {
+                if let vec = cache.sentenceVector(for: sentence) {
+                    sentenceVectors.append(vec)
+                }
+            }
+            if let pooled = meanPool(sentenceVectors),
+               let fitted = fitAndNormalize(pooled) {
+                return fitted
+            }
         }
 
         let tokens = extractWordTokens(from: normalized)
@@ -101,6 +121,20 @@ nonisolated public final class EmbeddingService: EmbeddingGenerating, Sendable {
             vector[0] = 1.0
         }
         return vector
+    }
+
+    private func extractSentences(_ text: String, limit: Int) -> [String] {
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = text
+        var sentences: [String] = []
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            let sentence = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sentence.isEmpty {
+                sentences.append(sentence)
+            }
+            return sentences.count < limit
+        }
+        return sentences
     }
 
     private func extractWordTokens(from text: String) -> [String] {

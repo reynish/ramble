@@ -409,7 +409,8 @@ struct RambleCoreTests {
             contextService: contextSvc,
             textInserter: inserter,
             refinerService: refiner,
-            historyStore: store
+            historyStore: store,
+            pasteboard: NSPasteboard.withUniqueName()
         )
 
         coordinator.start()

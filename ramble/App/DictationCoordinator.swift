@@ -48,6 +48,7 @@ public final class DictationCoordinator {
     public let textInserter: any TextInserting
     public let refinerService: any TranscriptRefining
     public let historyStore: any HistoryStoring
+    private let pasteboard: NSPasteboard
 
     public private(set) var pipelineState: PipelineState = .idle {
         didSet {
@@ -84,7 +85,8 @@ public final class DictationCoordinator {
         contextService: any ContextCapturing,
         textInserter: any TextInserting,
         refinerService: any TranscriptRefining,
-        historyStore: any HistoryStoring
+        historyStore: any HistoryStoring,
+        pasteboard: NSPasteboard = .general
     ) {
         self.settings = settings
         self.hotkeyManager = hotkeyManager
@@ -93,6 +95,7 @@ public final class DictationCoordinator {
         self.textInserter = textInserter
         self.refinerService = refinerService
         self.historyStore = historyStore
+        self.pasteboard = pasteboard
 
         wireCallbacks()
         refreshPermissionsStatus()
@@ -239,27 +242,47 @@ public final class DictationCoordinator {
     }
 
     /// Allows testing the full AI cleanup + storage pipeline directly from text without speaking.
-    public func runSimulatedDictation(rawText: String, context: CapturedAppContext? = nil) async {
+    public func runSimulatedDictation(
+        rawText: String,
+        context: CapturedAppContext? = nil,
+        additionalVocabulary: [String] = []
+    ) async {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let targetContext = context ?? contextService.captureActiveContext()
-        await processTranscript(rawTranscript: trimmed, context: targetContext, duration: 2.0, skipAutoInsert: true)
+        await processTranscript(
+            rawTranscript: trimmed,
+            context: targetContext,
+            duration: 2.0,
+            skipAutoInsert: true,
+            additionalVocabulary: additionalVocabulary
+        )
     }
 
     private func processTranscript(
         rawTranscript: String,
         context: CapturedAppContext,
         duration: Double,
-        skipAutoInsert: Bool = false
+        skipAutoInsert: Bool = false,
+        additionalVocabulary: [String] = []
     ) async {
         let backend = settings.activeBackend
         let profile = settings.profile(for: context)
-        let activeRubrics = settings.activeRubrics(for: context)
+        let activeRubrics = settings.activeRubrics(for: context, rawTranscript: rawTranscript)
         let relevantFeedback = (try? historyStore.fetchRelevantFeedback(
             rawTranscript: rawTranscript,
             context: context,
             limit: 4
         )) ?? []
+
+        var mergedVocabulary: [String] = []
+        for rawTerm in (profile?.customVocabulary ?? []) + additionalVocabulary {
+            let clean = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            if !mergedVocabulary.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+                mergedVocabulary.append(clean)
+            }
+        }
 
         pipelineState = .refining(
             rawTranscript: rawTranscript,
@@ -274,6 +297,7 @@ public final class DictationCoordinator {
                 profile: profile,
                 rubrics: activeRubrics,
                 feedbackExamples: relevantFeedback,
+                additionalVocabulary: additionalVocabulary,
                 backend: backend,
                 useFallbackCleanupOnFailure: settings.useFallbackCleanupOnFailure
             )
@@ -303,6 +327,7 @@ public final class DictationCoordinator {
                 appliedProfileName: profile?.displayName ?? context.category.displayName,
                 appliedStyleInstruction: resolvedStyle,
                 appliedRubricNames: activeRubrics.map(\.name),
+                appliedVocabulary: mergedVocabulary,
                 appliedFeedbackCount: relevantFeedback.count,
                 backendName: backend.name,
                 modelName: backend.model.isEmpty ? backend.kind.displayName : backend.model,
@@ -316,13 +341,13 @@ public final class DictationCoordinator {
                 pipelineState = .inserting(refinedText: finalText, targetApp: context.appName)
                 let inserted = (try? await textInserter.insertText(finalText, into: context)) ?? false
                 if !inserted {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(finalText, forType: .string)
+                    pasteboard.clearContents()
+                    pasteboard.setString(finalText, forType: .string)
                     statusBannerMessage = "Copied refined dictation to clipboard (grant Accessibility to auto-insert)."
                 }
             } else {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(finalText, forType: .string)
+                pasteboard.clearContents()
+                pasteboard.setString(finalText, forType: .string)
             }
 
             pipelineState = .completed(refinedText: finalText)
@@ -357,7 +382,7 @@ public final class DictationCoordinator {
         let context = entry.reconstructedContext()
         let backend = settings.activeBackend
         let profile = settings.profile(for: context)
-        let activeRubrics = settings.activeRubrics(for: context)
+        let activeRubrics = settings.activeRubrics(for: context, rawTranscript: entry.rawTranscript)
         let relevantFeedback = (try? historyStore.fetchRelevantFeedback(
             rawTranscript: entry.rawTranscript,
             context: context,
@@ -370,6 +395,7 @@ public final class DictationCoordinator {
             profile: profile,
             rubrics: activeRubrics,
             feedbackExamples: relevantFeedback,
+            additionalVocabulary: entry.appliedVocabulary,
             backend: backend,
             useFallbackCleanupOnFailure: settings.useFallbackCleanupOnFailure
         )
@@ -377,7 +403,7 @@ public final class DictationCoordinator {
 
     public func applyUpdatedRefinement(_ newRefinedText: String, to entry: DictationEntry) {
         let context = entry.reconstructedContext()
-        let activeRubrics = settings.activeRubrics(for: context)
+        let activeRubrics = settings.activeRubrics(for: context, rawTranscript: entry.rawTranscript)
         let relevantFeedback = (try? historyStore.fetchRelevantFeedback(
             rawTranscript: entry.rawTranscript,
             context: context,
@@ -463,8 +489,8 @@ public final class DictationCoordinator {
     }
 
     public func copyToClipboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     // MARK: - Internal Wiring
