@@ -57,7 +57,7 @@ final class RambleAppRuntime {
         }
     }
 
-    var menuBarSymbolName: String {
+    var menuBarOverrideSymbolName: String? {
         switch coordinator.pipelineState {
         case .recording:
             return "waveform.circle.fill"
@@ -66,7 +66,7 @@ final class RambleAppRuntime {
         case .error:
             return "exclamationmark.triangle.fill"
         case .idle, .completed:
-            return "waveform.and.mic"
+            return nil
         }
     }
 }
@@ -81,8 +81,14 @@ struct RambleApp: App {
         }
         .defaultSize(width: 980, height: 660)
 
-        MenuBarExtra("Ramble", systemImage: runtime.menuBarSymbolName) {
+        MenuBarExtra {
             MenuBarContentView(coordinator: runtime.coordinator)
+        } label: {
+            if let symbolName = runtime.menuBarOverrideSymbolName {
+                Label("Ramble", systemImage: symbolName)
+            } else {
+                Label("Ramble", image: "MenuBarIcon")
+            }
         }
         .menuBarExtraStyle(.window)
     }
